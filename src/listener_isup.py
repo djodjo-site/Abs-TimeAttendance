@@ -240,6 +240,7 @@ TRANSLATIONS = {
         "emp_dept": "Département",
         "emp_hourly_rate": "Taux horaire normal",
         "emp_ot_mult": "Multiplicateur heures sup.",
+        "emp_currency": "Devise du salaire",
         "emp_sched": "Horaires de travail assignés (1 ou plusieurs)",
         "emp_save_btn": "Enregistrer l'employé",
         "emp_list_title": "Liste des Employés",
@@ -394,6 +395,7 @@ TRANSLATIONS = {
         "emp_dept": "Department",
         "emp_hourly_rate": "Regular hourly rate",
         "emp_ot_mult": "Overtime multiplier",
+        "emp_currency": "Salary currency",
         "emp_sched": "Assigned work schedules (1 or more)",
         "emp_save_btn": "Save employee",
         "emp_list_title": "Employee List",
@@ -550,6 +552,26 @@ LECTEUR_PASSWORD = os.getenv("ATTENDANCE_VIEWER_PASSWORD", "password123")
 DEFAULT_HOURLY_RATE = float(os.getenv("ATTENDANCE_DEFAULT_HOURLY_RATE", "0.0"))
 DEFAULT_OT_MULTIPLIER = float(os.getenv("ATTENDANCE_DEFAULT_OT_MULTIPLIER", "1.5"))
 SALARY_CURRENCY = os.getenv("ATTENDANCE_SALARY_CURRENCY", "CDF")
+ALLOWED_CURRENCIES = ("CDF", "USD", "EUR")
+
+
+def _coerce_currency(val, default_currency: str = None) -> str:
+    fallback = (default_currency or SALARY_CURRENCY or "CDF").strip().upper()
+    if val is None:
+        return fallback
+    cleaned = str(val).strip().upper()
+    return cleaned if cleaned else fallback
+
+
+def currency_options_html(selected_currency: str = None) -> str:
+    active = _coerce_currency(selected_currency, SALARY_CURRENCY)
+    options = []
+    for curr in ALLOWED_CURRENCIES:
+        sel = "selected" if curr == active else ""
+        options.append(f'<option value="{curr}" {sel}>{curr}</option>')
+    if active not in ALLOWED_CURRENCIES:
+        options.append(f'<option value="{active}" selected>{active}</option>')
+    return "\n".join(options)
 
 
 def get_session_role(drh_session: str = None) -> str:
@@ -589,6 +611,7 @@ def init_database_tables():
                     department VARCHAR(100),
                     hourly_rate DOUBLE PRECISION DEFAULT 0,
                     overtime_multiplier DOUBLE PRECISION DEFAULT 1.5,
+                    salary_currency VARCHAR(10) DEFAULT 'CDF',
                     is_active BOOLEAN DEFAULT TRUE
                 )
             """)
@@ -612,6 +635,16 @@ def init_database_tables():
                 if not cursor.fetchone():
                     cursor.execute("""
                         ALTER TABLE employees ADD COLUMN overtime_multiplier DOUBLE PRECISION DEFAULT 1.5
+                    """)
+
+                cursor.execute("""
+                    SELECT column_name
+                    FROM information_schema.columns
+                    WHERE table_schema = 'public' AND table_name = 'employees' AND column_name = 'salary_currency'
+                """)
+                if not cursor.fetchone():
+                    cursor.execute("""
+                        ALTER TABLE employees ADD COLUMN salary_currency VARCHAR(10) DEFAULT 'CDF'
                     """)
 
             cursor.execute("""
@@ -827,16 +860,17 @@ def load_employee_schedules_map(cursor) -> dict:
 
 
 def load_employee_pay_map(cursor) -> dict:
-    """Charge les paramètres de rémunération (taux horaire et multiplicateur heures sup.) par matricule."""
+    """Charge les paramètres de rémunération (taux horaire, multiplicateur heures sup. et devise) par matricule."""
     pay_map = {}
     cursor.execute("""
-        SELECT badge_or_card_id, hourly_rate, overtime_multiplier
+        SELECT badge_or_card_id, hourly_rate, overtime_multiplier, salary_currency
         FROM employees
     """)
     for row in cursor.fetchall():
         pay_map[row["badge_or_card_id"]] = {
             "hourly_rate": _coerce_float(row.get("hourly_rate"), DEFAULT_HOURLY_RATE),
             "overtime_multiplier": _coerce_float(row.get("overtime_multiplier"), DEFAULT_OT_MULTIPLIER),
+            "salary_currency": _coerce_currency(row.get("salary_currency"), SALARY_CURRENCY),
         }
     return pay_map
 
@@ -962,9 +996,10 @@ def compute_salary_breakdown(
     return base_salary, overtime_salary
 
 
-def format_salary_amount(amount: float) -> str:
+def format_salary_amount(amount: float, currency: str = None) -> str:
+    curr = _coerce_currency(currency, SALARY_CURRENCY)
     formatted = f"{amount:,.2f}".replace(",", " ")
-    return f"{formatted} {SALARY_CURRENCY}".strip()
+    return f"{formatted} {curr}".strip()
 
 
 def format_duration_hm(total_seconds: int) -> str:
@@ -1426,7 +1461,8 @@ async def dashboard(request: Request, error: str = None, success: str = None, dr
                 sched_badges = '<span class="badge bg-light text-secondary border">Standard (08:00-17:00)</span>'
             rate_val = _coerce_float(emp.get('hourly_rate'), DEFAULT_HOURLY_RATE)
             mult_val = _coerce_float(emp.get('overtime_multiplier'), DEFAULT_OT_MULTIPLIER)
-            rate_display = f'<span class="small fw-semibold">{rate_val:g} {SALARY_CURRENCY}/h</span><br><span class="text-muted small">Sup ×{mult_val:g}</span>'
+            curr_val = _coerce_currency(emp.get('salary_currency'), SALARY_CURRENCY)
+            rate_display = f'<span class="small fw-semibold">{rate_val:g} {curr_val}/h</span><br><span class="text-muted small">Sup ×{mult_val:g}</span>'
             emp_rows_html += f"""
                 <tr class="emp-row">
                     <td class="ps-3"><code>{emp['badge_or_card_id']}</code></td>
@@ -1689,13 +1725,19 @@ async def dashboard(request: Request, error: str = None, success: str = None, dr
                                         </div>
                                         <div class="row">
                                             <div class="col-md-6 mb-3">
-                                                <label class="form-label text-secondary small fw-bold">{tr("emp_hourly_rate", current_lang)} ({SALARY_CURRENCY})</label>
+                                                <label class="form-label text-secondary small fw-bold">{tr("emp_hourly_rate", current_lang)}</label>
                                                 <input type="number" step="0.01" min="0" class="form-control" name="hourly_rate" value="{DEFAULT_HOURLY_RATE:g}">
                                             </div>
                                             <div class="col-md-6 mb-3">
                                                 <label class="form-label text-secondary small fw-bold">{tr("emp_ot_mult", current_lang)}</label>
                                                 <input type="number" step="0.05" min="0" class="form-control" name="overtime_multiplier" value="{DEFAULT_OT_MULTIPLIER:g}">
                                             </div>
+                                        </div>
+                                        <div class="mb-3">
+                                            <label class="form-label text-secondary small fw-bold">{tr("emp_currency", current_lang)}</label>
+                                            <select class="form-select" name="salary_currency">
+                                                {currency_options_html(SALARY_CURRENCY)}
+                                            </select>
                                         </div>
                                         <div class="mb-3">
                                             <label class="form-label text-secondary small fw-bold">{tr("emp_sched", current_lang)}</label>
@@ -1867,7 +1909,7 @@ async def dashboard(request: Request, error: str = None, success: str = None, dr
                                     <label class="form-label text-secondary small fw-bold">{tr("import_label", current_lang)}</label>
                                     <input type="file" class="form-control" name="file" accept=".xlsx, .xls, .csv" required>
                                     <div class="form-text">
-                                        {tr("import_help", current_lang)} <code>badge</code>, <code>prenom</code>, <code>nom</code>, <code>departement</code>, <code>taux_horaire</code>, <code>multiplicateur_sup</code>.
+                                        {tr("import_help", current_lang)} <code>badge</code>, <code>prenom</code>, <code>nom</code>, <code>departement</code>, <code>taux_horaire</code>, <code>multiplicateur_sup</code>, <code>devise</code>.
                                     </div>
                                 </div>
                                 <div class="col-md-4 d-flex align-items-end">
@@ -2014,6 +2056,7 @@ async def import_employees(file: UploadFile = File(...), drh_session: str = Cook
         col_dept = next((c for c in df.columns if c in ['departement', 'département', 'department', 'service', 'dept']), None)
         col_rate = next((c for c in df.columns if c in ['taux_horaire', 'taux', 'hourly_rate', 'rate', 'salaire_horaire']), None)
         col_mult = next((c for c in df.columns if c in ['multiplicateur_sup', 'multiplicateur', 'overtime_multiplier', 'ot_multiplier', 'maj_sup']), None)
+        col_curr = next((c for c in df.columns if c in ['devise', 'currency', 'salary_currency', 'monnaie']), None)
 
         if not col_badge or not col_nom:
             return RedirectResponse(
@@ -2034,19 +2077,21 @@ async def import_employees(file: UploadFile = File(...), drh_session: str = Cook
                 dept_val = str(row[col_dept]).strip() if col_dept and pd.notna(row[col_dept]) else None
                 rate_val = _coerce_float(row[col_rate], DEFAULT_HOURLY_RATE) if col_rate and pd.notna(row[col_rate]) else DEFAULT_HOURLY_RATE
                 mult_val = _coerce_float(row[col_mult], DEFAULT_OT_MULTIPLIER) if col_mult and pd.notna(row[col_mult]) else DEFAULT_OT_MULTIPLIER
+                curr_val = _coerce_currency(row[col_curr], SALARY_CURRENCY) if col_curr and pd.notna(row[col_curr]) else SALARY_CURRENCY
 
                 cursor.execute(
                     """
-                    INSERT INTO employees (badge_or_card_id, first_name, last_name, department, hourly_rate, overtime_multiplier, is_active)
-                    VALUES (%s, %s, %s, %s, %s, %s, TRUE)
+                    INSERT INTO employees (badge_or_card_id, first_name, last_name, department, hourly_rate, overtime_multiplier, salary_currency, is_active)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, TRUE)
                     ON CONFLICT (badge_or_card_id) DO UPDATE
                     SET first_name = EXCLUDED.first_name,
                         last_name = EXCLUDED.last_name,
                         department = EXCLUDED.department,
                         hourly_rate = EXCLUDED.hourly_rate,
-                        overtime_multiplier = EXCLUDED.overtime_multiplier
+                        overtime_multiplier = EXCLUDED.overtime_multiplier,
+                        salary_currency = EXCLUDED.salary_currency
                     """,
-                    (badge_val, prenom_val, nom_val, dept_val, rate_val, mult_val)
+                    (badge_val, prenom_val, nom_val, dept_val, rate_val, mult_val, curr_val)
                 )
                 imported_count += 1
             conn.commit()
@@ -2833,6 +2878,7 @@ async def attendance_summary(request: Request, start_date: str = None, end_date:
                         "overtime_seconds": 0,
                         "hourly_rate": _coerce_float(pay_cfg.get("hourly_rate"), DEFAULT_HOURLY_RATE),
                         "overtime_multiplier": _coerce_float(pay_cfg.get("overtime_multiplier"), DEFAULT_OT_MULTIPLIER),
+                        "salary_currency": _coerce_currency(pay_cfg.get("salary_currency"), SALARY_CURRENCY),
                     }
 
                 sorted_ts = sorted(info["timestamps"], key=lambda x: x[1])
@@ -2875,6 +2921,7 @@ async def attendance_summary(request: Request, start_date: str = None, end_date:
                 base_sal, ot_sal = compute_salary_breakdown(
                     srv_secs, ot_secs, data["hourly_rate"], data["overtime_multiplier"]
                 )
+                curr = data["salary_currency"]
 
                 summary_rows.append({
                     "badge": badge,
@@ -2885,8 +2932,8 @@ async def attendance_summary(request: Request, start_date: str = None, end_date:
                     "worked_hours": formatted_service,
                     "overtime_hours": formatted_overtime,
                     "has_overtime": ot_secs > 0,
-                    "base_salary_formatted": format_salary_amount(base_sal),
-                    "ot_salary_formatted": format_salary_amount(ot_sal),
+                    "base_salary_formatted": format_salary_amount(base_sal, curr),
+                    "ot_salary_formatted": format_salary_amount(ot_sal, curr),
                 })
 
         conn.close()
@@ -3166,6 +3213,7 @@ async def export_summary_excel(request: Request, start_date: str = None, end_dat
                     "overtime_seconds": 0,
                     "hourly_rate": _coerce_float(pay_cfg.get("hourly_rate"), DEFAULT_HOURLY_RATE),
                     "overtime_multiplier": _coerce_float(pay_cfg.get("overtime_multiplier"), DEFAULT_OT_MULTIPLIER),
+                    "salary_currency": _coerce_currency(pay_cfg.get("salary_currency"), SALARY_CURRENCY),
                 }
 
             sorted_ts = sorted(info["timestamps"], key=lambda x: x[1])
@@ -3197,6 +3245,7 @@ async def export_summary_excel(request: Request, start_date: str = None, end_dat
             base_sal, ot_sal = compute_salary_breakdown(
                 data["service_seconds"], data["overtime_seconds"], data["hourly_rate"], data["overtime_multiplier"]
             )
+            curr = data["salary_currency"]
             export_summary.append({
                 tr("excel_col_badge", current_lang): badge,
                 tr("excel_col_emp", current_lang): data["name"],
@@ -3205,8 +3254,8 @@ async def export_summary_excel(request: Request, start_date: str = None, end_dat
                 tr("excel_col_late", current_lang): data["late_days"],
                 tr("excel_col_total_hours", current_lang): format_duration_hm(data["service_seconds"]),
                 tr("excel_col_total_overtime", current_lang): format_duration_hm(data["overtime_seconds"]),
-                tr("excel_col_base_salary", current_lang): format_salary_amount(base_sal),
-                tr("excel_col_ot_salary", current_lang): format_salary_amount(ot_sal)
+                tr("excel_col_base_salary", current_lang): format_salary_amount(base_sal, curr),
+                tr("excel_col_ot_salary", current_lang): format_salary_amount(ot_sal, curr)
             })
 
         df = pd.DataFrame(export_summary)
@@ -3241,6 +3290,7 @@ async def add_employee(
     department: str = Form(None),
     hourly_rate: float = Form(DEFAULT_HOURLY_RATE),
     overtime_multiplier: float = Form(DEFAULT_OT_MULTIPLIER),
+    salary_currency: str = Form(SALARY_CURRENCY),
     schedule_ids: list[int] = Form(default=[]),
     drh_session: str = Cookie(None)
 ):
@@ -3256,20 +3306,22 @@ async def add_employee(
     primary_sched_id = schedule_ids[0] if schedule_ids else None
     clean_rate = _coerce_float(hourly_rate, DEFAULT_HOURLY_RATE)
     clean_mult = _coerce_float(overtime_multiplier, DEFAULT_OT_MULTIPLIER)
+    clean_curr = _coerce_currency(salary_currency, SALARY_CURRENCY)
     conn = None
     try:
         conn = get_db_connection()
         with conn.cursor() as cursor:
             cursor.execute(
                 """
-                INSERT INTO employees (badge_or_card_id, first_name, last_name, department, hourly_rate, overtime_multiplier, schedule_id, is_active)
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                INSERT INTO employees (badge_or_card_id, first_name, last_name, department, hourly_rate, overtime_multiplier, salary_currency, schedule_id, is_active)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
                 ON CONFLICT (badge_or_card_id) DO UPDATE
                 SET first_name = EXCLUDED.first_name,
                     last_name = EXCLUDED.last_name,
                     department = EXCLUDED.department,
                     hourly_rate = EXCLUDED.hourly_rate,
                     overtime_multiplier = EXCLUDED.overtime_multiplier,
+                    salary_currency = EXCLUDED.salary_currency,
                     schedule_id = EXCLUDED.schedule_id,
                     is_active = EXCLUDED.is_active
                 """,
@@ -3280,6 +3332,7 @@ async def add_employee(
                     department.strip() if department else None,
                     clean_rate,
                     clean_mult,
+                    clean_curr,
                     primary_sched_id,
                     True
                 )
@@ -3383,6 +3436,7 @@ async def edit_employee_page(request: Request, badge_id: str, drh_session: str =
 
     emp_rate_val = _coerce_float(employee.get('hourly_rate'), DEFAULT_HOURLY_RATE)
     emp_mult_val = _coerce_float(employee.get('overtime_multiplier'), DEFAULT_OT_MULTIPLIER)
+    emp_curr_val = _coerce_currency(employee.get('salary_currency'), SALARY_CURRENCY)
 
     html_content = f"""
     <!DOCTYPE html>
@@ -3437,13 +3491,19 @@ async def edit_employee_page(request: Request, badge_id: str, drh_session: str =
                         </div>
                         <div class="row">
                             <div class="col-md-6 mb-3">
-                                <label class="form-label text-secondary small fw-bold">{tr("emp_hourly_rate", current_lang)} ({SALARY_CURRENCY})</label>
+                                <label class="form-label text-secondary small fw-bold">{tr("emp_hourly_rate", current_lang)}</label>
                                 <input type="number" step="0.01" min="0" class="form-control" name="hourly_rate" value="{emp_rate_val:g}">
                             </div>
                             <div class="col-md-6 mb-3">
                                 <label class="form-label text-secondary small fw-bold">{tr("emp_ot_mult", current_lang)}</label>
                                 <input type="number" step="0.05" min="0" class="form-control" name="overtime_multiplier" value="{emp_mult_val:g}">
                             </div>
+                        </div>
+                        <div class="mb-3">
+                            <label class="form-label text-secondary small fw-bold">{tr("emp_currency", current_lang)}</label>
+                            <select class="form-select" name="salary_currency">
+                                {currency_options_html(emp_curr_val)}
+                            </select>
                         </div>
                         <div class="mb-3">
                             <label class="form-label text-secondary small fw-bold">{tr("emp_sched", current_lang)}</label>
@@ -3479,6 +3539,7 @@ async def update_employee(
     department: str = Form(None),
     hourly_rate: float = Form(DEFAULT_HOURLY_RATE),
     overtime_multiplier: float = Form(DEFAULT_OT_MULTIPLIER),
+    salary_currency: str = Form(SALARY_CURRENCY),
     schedule_ids: list[int] = Form(default=[]),
     is_active: str = Form(None),
     drh_session: str = Cookie(None)
@@ -3496,6 +3557,7 @@ async def update_employee(
     primary_sched_id = schedule_ids[0] if schedule_ids else None
     clean_rate = _coerce_float(hourly_rate, DEFAULT_HOURLY_RATE)
     clean_mult = _coerce_float(overtime_multiplier, DEFAULT_OT_MULTIPLIER)
+    clean_curr = _coerce_currency(salary_currency, SALARY_CURRENCY)
     conn = None
     try:
         conn = get_db_connection()
@@ -3504,7 +3566,7 @@ async def update_employee(
             cursor.execute(
                 """
                 UPDATE employees
-                SET badge_or_card_id = %s, first_name = %s, last_name = %s, department = %s, hourly_rate = %s, overtime_multiplier = %s, schedule_id = %s, is_active = %s
+                SET badge_or_card_id = %s, first_name = %s, last_name = %s, department = %s, hourly_rate = %s, overtime_multiplier = %s, salary_currency = %s, schedule_id = %s, is_active = %s
                 WHERE badge_or_card_id = %s
                 """,
                 (
@@ -3514,6 +3576,7 @@ async def update_employee(
                     department.strip() if department else None,
                     clean_rate,
                     clean_mult,
+                    clean_curr,
                     primary_sched_id,
                     is_active_bool,
                     old_badge_id
