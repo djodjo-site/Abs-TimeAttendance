@@ -302,7 +302,8 @@ TRANSLATIONS = {
         "sum_late_days": "Jours en Retard",
         "sum_worked_hours": "Heures de Service",
         "sum_overtime_hours": "Heures Supplémentaires",
-        "sum_salary": "Salaire Estimé",
+        "sum_base_salary": "Salaire de Base",
+        "sum_ot_salary": "Salaire Heures Sup.",
         "export_summary_excel": "Résumé d'exportation (.xlsx)",
         "unknown": "Inconnu",
         "excel_sheet_rep": "Rapport Pointage",
@@ -317,7 +318,8 @@ TRANSLATIONS = {
         "excel_col_overtime": "Heures Supplémentaires",
         "excel_col_total_hours": "Total Heures de Service",
         "excel_col_total_overtime": "Total Heures Supplémentaires",
-        "excel_col_salary": "Salaire Estimé",
+        "excel_col_base_salary": "Salaire de Base",
+        "excel_col_ot_salary": "Salaire Heures Sup.",
         "excel_col_dev": "Terminal",
         "excel_col_status": "Statut",
         "excel_col_present": "Jours Présents",
@@ -454,7 +456,8 @@ TRANSLATIONS = {
         "sum_late_days": "Late Days",
         "sum_worked_hours": "Service Hours",
         "sum_overtime_hours": "Overtime Hours",
-        "sum_salary": "Estimated Salary",
+        "sum_base_salary": "Base Salary",
+        "sum_ot_salary": "Overtime Pay",
         "export_summary_excel": "Export Summary (.xlsx)",
         "unknown": "Unknown",
         "excel_sheet_rep": "Attendance Report",
@@ -469,7 +472,8 @@ TRANSLATIONS = {
         "excel_col_overtime": "Overtime Hours",
         "excel_col_total_hours": "Total Service Hours",
         "excel_col_total_overtime": "Total Overtime Hours",
-        "excel_col_salary": "Estimated Salary",
+        "excel_col_base_salary": "Base Salary",
+        "excel_col_ot_salary": "Overtime Pay",
         "excel_col_dev": "Device",
         "excel_col_status": "Status",
         "excel_col_present": "Present Days",
@@ -940,13 +944,22 @@ def compute_service_and_overtime(
     return service_seconds, overtime_seconds
 
 
-def compute_salary_amount(service_seconds: int, overtime_seconds: int, hourly_rate: float, overtime_multiplier: float) -> float:
-    """Calcule automatiquement le salaire total (heures de service + heures supplémentaires)."""
+def compute_salary_breakdown(
+    service_seconds: int,
+    overtime_seconds: int,
+    hourly_rate: float,
+    overtime_multiplier: float
+) -> tuple[float, float]:
+    """
+    Calcule séparément :
+    - base_salary : rémunération stricte des heures de service
+    - overtime_salary : rémunération distincte des heures supplémentaires
+    """
     rate = max(0.0, float(hourly_rate or 0.0))
     mult = max(0.0, float(overtime_multiplier if overtime_multiplier is not None else DEFAULT_OT_MULTIPLIER))
-    regular_pay = (max(0, int(service_seconds)) / 3600.0) * rate
-    overtime_pay = (max(0, int(overtime_seconds)) / 3600.0) * rate * mult
-    return round(regular_pay + overtime_pay, 2)
+    base_salary = round((max(0, int(service_seconds)) / 3600.0) * rate, 2)
+    overtime_salary = round((max(0, int(overtime_seconds)) / 3600.0) * rate * mult, 2)
+    return base_salary, overtime_salary
 
 
 def format_salary_amount(amount: float) -> str:
@@ -2859,7 +2872,7 @@ async def attendance_summary(request: Request, start_date: str = None, end_date:
                 o_mins = (ot_secs % 3600) // 60
                 formatted_overtime = f"0 h {o_mins:02d} min" if o_hrs == 0 else f"{o_hrs}h {o_mins:02d} min"
 
-                salary_val = compute_salary_amount(
+                base_sal, ot_sal = compute_salary_breakdown(
                     srv_secs, ot_secs, data["hourly_rate"], data["overtime_multiplier"]
                 )
 
@@ -2872,7 +2885,8 @@ async def attendance_summary(request: Request, start_date: str = None, end_date:
                     "worked_hours": formatted_service,
                     "overtime_hours": formatted_overtime,
                     "has_overtime": ot_secs > 0,
-                    "salary_formatted": format_salary_amount(salary_val),
+                    "base_salary_formatted": format_salary_amount(base_sal),
+                    "ot_salary_formatted": format_salary_amount(ot_sal),
                 })
 
         conn.close()
@@ -2893,6 +2907,11 @@ async def attendance_summary(request: Request, start_date: str = None, end_date:
                 if row["has_overtime"]
                 else f'<span class="text-muted">{row["overtime_hours"]}</span>'
             )
+            ot_sal_cell = (
+                f'<span class="fw-bold text-primary">{row["ot_salary_formatted"]}</span>'
+                if row["has_overtime"]
+                else f'<span class="text-muted">{row["ot_salary_formatted"]}</span>'
+            )
             summary_table_rows += f"""
                                 <tr>
                                     <td class="text-start ps-4 fw-semibold">{row['employee']}</td>
@@ -2901,13 +2920,14 @@ async def attendance_summary(request: Request, start_date: str = None, end_date:
                                     <td><span class="badge bg-warning bg-opacity-20 text-dark">{row['late_days']}</span></td>
                                     <td class="fw-bold text-primary">{row['worked_hours']}</td>
                                     <td>{ot_cell}</td>
-                                    <td class="pe-4 fw-bold text-success">{row['salary_formatted']}</td>
+                                    <td class="fw-bold text-success">{row['base_salary_formatted']}</td>
+                                    <td class="pe-4">{ot_sal_cell}</td>
                                 </tr>
             """
     else:
         summary_table_rows = f"""
                                 <tr>
-                                    <td colspan="7" class="text-center py-4 text-muted">{tr("sum_none", current_lang)}</td>
+                                    <td colspan="8" class="text-center py-4 text-muted">{tr("sum_none", current_lang)}</td>
                                 </tr>
         """
 
@@ -3064,7 +3084,8 @@ async def attendance_summary(request: Request, start_date: str = None, end_date:
                                     <th>{tr("sum_late_days", current_lang)}</th>
                                     <th>{tr("sum_worked_hours", current_lang)}</th>
                                     <th>{tr("sum_overtime_hours", current_lang)}</th>
-                                    <th class="pe-4">{tr("sum_salary", current_lang)}</th>
+                                    <th>{tr("sum_base_salary", current_lang)}</th>
+                                    <th class="pe-4">{tr("sum_ot_salary", current_lang)}</th>
                                 </tr>
                             </thead>
                             <tbody>
@@ -3173,7 +3194,7 @@ async def export_summary_excel(request: Request, start_date: str = None, end_dat
 
         export_summary = []
         for badge, data in emp_stats.items():
-            salary_val = compute_salary_amount(
+            base_sal, ot_sal = compute_salary_breakdown(
                 data["service_seconds"], data["overtime_seconds"], data["hourly_rate"], data["overtime_multiplier"]
             )
             export_summary.append({
@@ -3184,7 +3205,8 @@ async def export_summary_excel(request: Request, start_date: str = None, end_dat
                 tr("excel_col_late", current_lang): data["late_days"],
                 tr("excel_col_total_hours", current_lang): format_duration_hm(data["service_seconds"]),
                 tr("excel_col_total_overtime", current_lang): format_duration_hm(data["overtime_seconds"]),
-                tr("excel_col_salary", current_lang): format_salary_amount(salary_val)
+                tr("excel_col_base_salary", current_lang): format_salary_amount(base_sal),
+                tr("excel_col_ot_salary", current_lang): format_salary_amount(ot_sal)
             })
 
         df = pd.DataFrame(export_summary)
