@@ -142,6 +142,7 @@ hr { border-color: var(--ta-border); opacity: 1; }
 </style>
 """
 
+
 @app.middleware("http")
 async def inject_global_design(request: Request, call_next):
     response = await call_next(request)
@@ -292,9 +293,9 @@ TRANSLATIONS = {
         "sum_report_title": "Rapport de synthèse par employé",
         "collaborators": "employés",
         "sum_none": "Aucune donnée trouvée pour cette période.",
-        "sum_present_days": "De nos jours",
+        "sum_present_days": "Jours Présents",
         "sum_absent_days": "Jours Absents",
-        "sum_late_days": "Jours tardifs",
+        "sum_late_days": "Jours en Retard",
         "sum_worked_hours": "Heures Travaillées",
         "export_summary_excel": "Résumé d'exportation (.xlsx)",
         "unknown": "Inconnu",
@@ -507,7 +508,7 @@ async def set_language(lang_code: str, request: Request):
     return response
 
 
-# Routes directe pour servir le logo ABS
+# Route directe pour servir le logo ABS
 @app.get("/static/logo.png")
 async def get_logo():
     base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -518,13 +519,12 @@ async def get_logo():
 
 
 # Comptes configurables par variables d'environnement.
-# Changez impérativement les mots de passe avant toute mise en production.
 DRH_USERNAME = os.getenv("ATTENDANCE_DRH_USERNAME", "drh")
-DRH_PASSWORD = os.getenv("ATTENDANCE_DRH_PASSWORD", "CHANGE_ME_DRH")
+DRH_PASSWORD = os.getenv("ATTENDANCE_DRH_PASSWORD", "password123")
 SUPERVISOR_USERNAME = os.getenv("ATTENDANCE_SUPERVISOR_USERNAME", "superviseur")
-SUPERVISOR_PASSWORD = os.getenv("ATTENDANCE_SUPERVISOR_PASSWORD", "CHANGE_ME_SUPERVISOR")
+SUPERVISOR_PASSWORD = os.getenv("ATTENDANCE_SUPERVISOR_PASSWORD", "password123")
 LECTEUR_USERNAME = os.getenv("ATTENDANCE_VIEWER_USERNAME", "lecteur")
-LECTEUR_PASSWORD = os.getenv("ATTENDANCE_VIEWER_PASSWORD", "CHANGE_ME_VIEWER")
+LECTEUR_PASSWORD = os.getenv("ATTENDANCE_VIEWER_PASSWORD", "password123")
 
 
 def get_session_role(drh_session: str = None) -> str:
@@ -556,7 +556,6 @@ def init_database_tables():
         conn = get_db_connection()
         conn.autocommit = False
         with conn.cursor() as cursor:
-            # Table des employés (si schema.sql ne l'a pas encore créée)
             cursor.execute("""
                 CREATE TABLE IF NOT EXISTS employees (
                     badge_or_card_id VARCHAR(100) PRIMARY KEY,
@@ -567,7 +566,6 @@ def init_database_tables():
                 )
             """)
 
-            # Table des logs bruts (si schema.sql ne l'a pas encore créée)
             cursor.execute("""
                 CREATE TABLE IF NOT EXISTS attendance_raw_logs (
                     id SERIAL PRIMARY KEY,
@@ -578,7 +576,6 @@ def init_database_tables():
                 )
             """)
 
-            # Table de renommage des appareils
             cursor.execute("""
                 CREATE TABLE IF NOT EXISTS devices_mapping (
                     device_key VARCHAR(100) PRIMARY KEY,
@@ -586,7 +583,6 @@ def init_database_tables():
                 )
             """)
 
-            # Table des horaires de travail
             cursor.execute("""
                 CREATE TABLE IF NOT EXISTS work_schedules (
                     id SERIAL PRIMARY KEY,
@@ -597,7 +593,6 @@ def init_database_tables():
                 )
             """)
 
-            # Insérer l'horaire standard par défaut s'il n'en existe aucun (sans horaire samedi par défaut)
             cursor.execute("SELECT COUNT(*) as cnt FROM work_schedules")
             res = cursor.fetchone()
             if res and res['cnt'] == 0:
@@ -607,7 +602,6 @@ def init_database_tables():
                         ('Horaire Standard (08:00 - 17:00)', '08:00:00', '17:00:00', 30)
                 """)
 
-            # Vérifier si la colonne schedule_id existe dans employees, sinon l'ajouter (compatibilité)
             if _table_exists(cursor, "employees"):
                 cursor.execute("""
                     SELECT column_name
@@ -619,7 +613,6 @@ def init_database_tables():
                         ALTER TABLE employees ADD COLUMN schedule_id INT REFERENCES work_schedules(id)
                     """)
 
-            # Table d'association plusieurs-à-plusieurs entre employés et horaires
             cursor.execute("""
                 CREATE TABLE IF NOT EXISTS employee_schedules (
                     badge_or_card_id VARCHAR(100) REFERENCES employees(badge_or_card_id) ON DELETE CASCADE,
@@ -628,7 +621,6 @@ def init_database_tables():
                 )
             """)
 
-            # Migrer les anciens schedule_id uniques vers employee_schedules si non présents
             cursor.execute("""
                 INSERT INTO employee_schedules (badge_or_card_id, schedule_id)
                 SELECT badge_or_card_id, schedule_id
@@ -653,37 +645,208 @@ def init_database_tables():
                 pass
 
 
+# ---------------------------------------------------------------------------
+# LOGIQUE HORAIRE PAR EMPLOYÉ (MATIN/JOUR vs SOIR/NUIT)
+# ---------------------------------------------------------------------------
+def _coerce_time(val, default_t: time) -> time:
+    if isinstance(val, time):
+        return val
+    if isinstance(val, datetime):
+        return val.time()
+    if isinstance(val, str) and val.strip():
+        parts = val.strip().split(":")
+        try:
+            h = int(parts[0])
+            m = int(parts[1]) if len(parts) > 1 else 0
+            s = int(float(parts[2])) if len(parts) > 2 else 0
+            return time(h, m, s)
+        except Exception:
+            return default_t
+    return default_t
 
-def select_best_schedule(schedules_list, p_date, check_in_dt=None, check_out_dt=None):
-    """Sélectionne l'horaire le plus adapté parmi les horaires assignés à un employé."""
+
+def _parse_iso_date(val: str) -> date:
+    try:
+        return date.fromisoformat(str(val).strip())
+    except Exception:
+        return date.today()
+
+
+def is_overnight_schedule(start_t: time, end_t: time) -> bool:
+    """Retourne True si l'horaire chevauche minuit (ex: Soir/Nuit 17:30 -> 07:30)."""
+    return end_t <= start_t
+
+
+def get_schedule_bounds(p_date: date, start_t: time, end_t: time, check_in_dt: datetime = None):
+    """
+    Calcule les bornes (start_dt, end_dt) d'un horaire pour une journée donnée.
+    Pour un horaire de nuit/soir (end_t <= start_t), l'heure de fin est sur le jour suivant.
+    Si l'arrivée a lieu tôt le matin (ex. entre 00:00 et end_t), vérifie si le shift a débuté la veille.
+    """
+    start_dt = datetime.combine(p_date, start_t)
+    if is_overnight_schedule(start_t, end_t):
+        if check_in_dt and check_in_dt.time() <= end_t:
+            prev_start = start_dt - timedelta(days=1)
+            if abs((check_in_dt - prev_start).total_seconds()) < abs((check_in_dt - start_dt).total_seconds()):
+                start_dt = prev_start
+        end_dt = datetime.combine(start_dt.date() + timedelta(days=1), end_t)
+    else:
+        end_dt = datetime.combine(p_date, end_t)
+    return start_dt, end_dt
+
+
+def get_employee_schedule(schedules_list, p_date: date, check_in_dt: datetime = None):
+    """
+    Calcule les paramètres horaires UNIQUEMENT à partir des horaires attribués à l'employé.
+    Retourne (start_time, end_time, tolerance_minutes, is_overnight, start_dt, end_dt).
+    """
+    d_obj = p_date if isinstance(p_date, date) else date.today()
+
     if not schedules_list:
-        return (time(8, 0), time(17, 0), 30)
+        st, et, tol = time(8, 0), time(17, 0), 30
+        s_dt, e_dt = get_schedule_bounds(d_obj, st, et, check_in_dt)
+        return (st, et, tol, False, s_dt, e_dt)
+
     if len(schedules_list) == 1 or not check_in_dt:
         s = schedules_list[0]
-        return (
-            s.get("start_time") or time(8, 0),
-            s.get("end_time") or time(17, 0),
-            s.get("late_tolerance_minutes") if s.get("late_tolerance_minutes") is not None else 30,
-        )
-
-    d_obj = p_date if isinstance(p_date, date) else date.today()
-    for s in schedules_list:
-        st = s.get("start_time") or time(8, 0)
-        et = s.get("end_time") or time(17, 0)
+        st = _coerce_time(s.get("start_time"), time(8, 0))
+        et = _coerce_time(s.get("end_time"), time(17, 0))
         tol = s.get("late_tolerance_minutes") if s.get("late_tolerance_minutes") is not None else 30
-        max_arr = datetime.combine(d_obj, st) + timedelta(minutes=tol)
-        if check_in_dt <= max_arr and (check_out_dt is None or check_out_dt == check_in_dt or check_out_dt.time() >= et):
-            return (st, et, tol)
+        s_dt, e_dt = get_schedule_bounds(d_obj, st, et, check_in_dt)
+        return (st, et, tol, is_overnight_schedule(st, et), s_dt, e_dt)
 
-    best_s = min(
-        schedules_list,
-        key=lambda s: abs((datetime.combine(d_obj, s.get("start_time") or time(8, 0)) - check_in_dt).total_seconds())
-    )
-    return (
-        best_s.get("start_time") or time(8, 0),
-        best_s.get("end_time") or time(17, 0),
-        best_s.get("late_tolerance_minutes") if best_s.get("late_tolerance_minutes") is not None else 30,
-    )
+    # Plusieurs horaires assignés à cet employé : privilégier ceux dont l'heure d'arrivée
+    # est dans la fenêtre (jusqu'à 2h avant le début jusqu'à la fin de tolérance de retard),
+    # puis à défaut le début d'horaire le plus proche de check_in_dt.
+    in_window_candidates = []
+    fallback_candidates = []
+
+    for s in schedules_list:
+        st = _coerce_time(s.get("start_time"), time(8, 0))
+        et = _coerce_time(s.get("end_time"), time(17, 0))
+        tol = s.get("late_tolerance_minutes") if s.get("late_tolerance_minutes") is not None else 30
+        overnight = is_overnight_schedule(st, et)
+        s_dt, e_dt = get_schedule_bounds(d_obj, st, et, check_in_dt)
+        diff_sec = abs((check_in_dt - s_dt).total_seconds())
+        max_arr_dt = s_dt + timedelta(minutes=tol)
+
+        entry = (diff_sec, st, et, tol, overnight, s_dt, e_dt)
+        fallback_candidates.append(entry)
+        if (s_dt - timedelta(hours=2)) <= check_in_dt <= max_arr_dt:
+            in_window_candidates.append(entry)
+
+    pool = in_window_candidates if in_window_candidates else fallback_candidates
+    pool.sort(key=lambda x: x[0])
+    _, st, et, tol, overnight, s_dt, e_dt = pool[0]
+    return (st, et, tol, overnight, s_dt, e_dt)
+
+
+def load_employee_schedules_map(cursor) -> dict:
+    """Charge tous les horaires assignés à chaque employé par matricule."""
+    sched_map = {}
+    cursor.execute("""
+        SELECT es.badge_or_card_id, ws.id, ws.name, ws.start_time, ws.end_time, ws.late_tolerance_minutes
+        FROM employee_schedules es
+        JOIN work_schedules ws ON es.schedule_id = ws.id
+        ORDER BY ws.id ASC
+    """)
+    for row in cursor.fetchall():
+        sched_map.setdefault(row["badge_or_card_id"], []).append(row)
+
+    cursor.execute("""
+        SELECT e.badge_or_card_id, ws.id, ws.name, ws.start_time, ws.end_time, ws.late_tolerance_minutes
+        FROM employees e
+        JOIN work_schedules ws ON e.schedule_id = ws.id
+        WHERE e.schedule_id IS NOT NULL
+    """)
+    for row in cursor.fetchall():
+        badge = row["badge_or_card_id"]
+        if badge not in sched_map:
+            sched_map[badge] = [row]
+
+    return sched_map
+
+
+def group_logs_by_shift(raw_logs, emp_scheds_lookup, start_date_str: str = None, end_date_str: str = None):
+    """
+    Regroupe les pointages par (badge, shift_date).
+    Pour un horaire du soir/nuit (end_time <= start_time), le pointage de sortie
+    effectué le jour suivant (J+1) est rattaché au shift démarré la veille (J).
+    """
+    sorted_logs = sorted(raw_logs, key=lambda r: r["exact_punch"])
+    grouped = {}
+
+    for r in sorted_logs:
+        badge = r["badge_or_card_id"]
+        ts = r["exact_punch"]
+        p_date = r["punch_date"] if isinstance(r["punch_date"], date) else ts.date()
+
+        assigned_list = list(emp_scheds_lookup.get(badge) or [])
+        if not assigned_list and r.get("schedule_start"):
+            assigned_list = [{
+                "start_time": r["schedule_start"],
+                "end_time": r["schedule_end"],
+                "late_tolerance_minutes": r.get("late_tolerance_minutes"),
+            }]
+
+        overnight_scheds = [
+            s for s in assigned_list
+            if is_overnight_schedule(
+                _coerce_time(s.get("start_time"), time(8, 0)),
+                _coerce_time(s.get("end_time"), time(17, 0)),
+            )
+        ]
+
+        shift_date = p_date
+        if overnight_scheds:
+            prev_day = p_date - timedelta(days=1)
+            prev_key = (badge, str(prev_day))
+            # 1) Si un shift du soir a commencé la veille (J-1) et n'a pas encore de sortie
+            if prev_key in grouped and len(grouped[prev_key]["timestamps"]) == 1:
+                prev_in = grouped[prev_key]["timestamps"][0][1]
+                if 0 < (ts - prev_in).total_seconds() <= 18 * 3600:
+                    shift_date = prev_day
+            # 2) Ou si l'employé n'a QUE des horaires de nuit/soir et pointe le matin
+            #    (sortie orpheline dont l'entrée est hors de la plage filtrée)
+            elif len(overnight_scheds) == len(assigned_list):
+                max_end_t = max(
+                    _coerce_time(s.get("end_time"), time(7, 30)) for s in overnight_scheds
+                )
+                cutoff_dt = datetime.combine(p_date, max_end_t) + timedelta(hours=3)
+                if ts <= cutoff_dt and prev_key not in grouped:
+                    shift_date = prev_day
+
+        key = (badge, str(shift_date))
+        if key not in grouped:
+            grouped[key] = {
+                "badge_or_card_id": badge,
+                "first_name": r.get("first_name", ""),
+                "last_name": r.get("last_name", ""),
+                "department": r.get("department", "-"),
+                "assigned_schedules": assigned_list,
+                "punch_date": shift_date,
+                "device_id": r.get("device_id"),
+                "timestamps": [],
+            }
+        grouped[key]["timestamps"].append((r.get("id"), ts, r.get("device_id")))
+
+    if start_date_str and end_date_str:
+        s_bound = _parse_iso_date(start_date_str)
+        e_bound = _parse_iso_date(end_date_str)
+        grouped = {
+            k: v for k, v in grouped.items()
+            if s_bound <= v["punch_date"] <= e_bound
+        }
+
+    return grouped
+
+
+def _compute_worked_seconds(check_in: datetime, check_out: datetime, is_overnight: bool) -> int:
+    check_out_dt = check_out
+    if is_overnight and check_out_dt < check_in:
+        check_out_dt = check_out_dt + timedelta(days=1)
+    return max(0, int((check_out_dt - check_in).total_seconds()))
+
 
 @app.on_event("startup")
 async def startup_event():
@@ -847,51 +1010,12 @@ async def supervisor_export_page(request: Request, start_date: str = None, end_d
                 background-color: var(--hik-red-dark) !important;
                 border-color: var(--hik-red-dark) !important;
             }}
-            .btn-outline-primary {{
-                color: var(--hik-red) !important;
-                border-color: var(--hik-red) !important;
-            }}
-            .btn-outline-primary:hover {{
-                background-color: var(--hik-red) !important;
-                color: #ffffff !important;
-            }}
             .bg-primary {{
                 background-color: var(--hik-red) !important;
-            }}
-            .bg-secondary, .bg-dark {{
-                background-color: var(--hik-grey) !important;
             }}
             .text-primary {{
                 color: var(--hik-red) !important;
             }}
-            .border-primary {{
-                border-color: var(--hik-red) !important;
-            }}
-            .nav-pills .nav-link {{
-                color: var(--hik-grey);
-            }}
-            .nav-pills .nav-link.active {{
-                background-color: var(--hik-red) !important;
-                color: #ffffff !important;
-            }}
-            .page-item.active .page-link {{
-                background-color: var(--hik-red) !important;
-                border-color: var(--hik-red) !important;
-                color: #ffffff !important;
-            }}
-            .page-link {{
-                color: var(--hik-grey);
-            }}
-            .page-link:hover {{
-                color: var(--hik-red);
-            }}
-            .navbar {{
-                background: linear-gradient(135deg, #232527 0%, #3A3D40 100%) !important;
-                border-bottom: 3px solid #D71920;
-            }}
-            .bg-primary, .btn-primary {{ background-color: #D71920 !important; border-color: #D71920 !important; }}
-            .btn-primary:hover {{ background-color: #B01218 !important; border-color: #B01218 !important; }}
-            .text-primary {{ color: #D71920 !important; }}
             .card {{
                 border: none;
                 border-radius: 12px;
@@ -959,7 +1083,6 @@ async def supervisor_export_page(request: Request, start_date: str = None, end_d
     </html>
     """
     return HTMLResponse(content=html_content)
-
 
 
 @app.get("/viewer-export", response_class=HTMLResponse)
@@ -1011,51 +1134,9 @@ async def viewer_export_page(request: Request, start_date: str = None, end_date:
                 background-color: var(--hik-red-dark) !important;
                 border-color: var(--hik-red-dark) !important;
             }}
-            .btn-outline-primary {{
-                color: var(--hik-red) !important;
-                border-color: var(--hik-red) !important;
-            }}
-            .btn-outline-primary:hover {{
-                background-color: var(--hik-red) !important;
-                color: #ffffff !important;
-            }}
             .bg-primary {{
                 background-color: var(--hik-red) !important;
             }}
-            .bg-secondary, .bg-dark {{
-                background-color: var(--hik-grey) !important;
-            }}
-            .text-primary {{
-                color: var(--hik-red) !important;
-            }}
-            .border-primary {{
-                border-color: var(--hik-red) !important;
-            }}
-            .nav-pills .nav-link {{
-                color: var(--hik-grey);
-            }}
-            .nav-pills .nav-link.active {{
-                background-color: var(--hik-red) !important;
-                color: #ffffff !important;
-            }}
-            .page-item.active .page-link {{
-                background-color: var(--hik-red) !important;
-                border-color: var(--hik-red) !important;
-                color: #ffffff !important;
-            }}
-            .page-link {{
-                color: var(--hik-grey);
-            }}
-            .page-link:hover {{
-                color: var(--hik-red);
-            }}
-            .navbar {{
-                background: linear-gradient(135deg, #232527 0%, #3A3D40 100%) !important;
-                border-bottom: 3px solid #D71920;
-            }}
-            .bg-primary, .btn-primary {{ background-color: #D71920 !important; border-color: #D71920 !important; }}
-            .btn-primary:hover {{ background-color: #B01218 !important; border-color: #B01218 !important; }}
-            .text-primary {{ color: #D71920 !important; }}
             .card {{
                 border: none;
                 border-radius: 12px;
@@ -1124,6 +1205,7 @@ async def viewer_export_page(request: Request, start_date: str = None, end_date:
     """
     return HTMLResponse(content=html_content)
 
+
 @app.head("/")
 async def head_root():
     return Response(status_code=200)
@@ -1139,7 +1221,6 @@ async def dashboard(request: Request, error: str = None, success: str = None, dr
     if role == "viewer":
         return RedirectResponse(url="/viewer-export", status_code=303)
 
-    is_readonly = (role == "viewer")
     current_lang = get_lang(request, lang)
     employees = []
     devices = []
@@ -1149,18 +1230,7 @@ async def dashboard(request: Request, error: str = None, success: str = None, dr
     try:
         conn = get_db_connection()
         with conn.cursor() as cursor:
-            emp_sched_map = {}
-            try:
-                cursor.execute("""
-                    SELECT es.badge_or_card_id, ws.id, ws.name, ws.start_time, ws.end_time
-                    FROM employee_schedules es
-                    JOIN work_schedules ws ON es.schedule_id = ws.id
-                    ORDER BY ws.id ASC
-                """)
-                for row in cursor.fetchall():
-                    emp_sched_map.setdefault(row['badge_or_card_id'], []).append(row)
-            except Exception:
-                conn.rollback()
+            emp_sched_map = load_employee_schedules_map(cursor)
 
             try:
                 cursor.execute("""
@@ -1287,132 +1357,6 @@ async def dashboard(request: Request, error: str = None, success: str = None, dr
     else:
         dev_rows_html = f'<tr><td colspan="3" class="text-center py-3 text-muted">{tr("dev_none", current_lang)}</td></tr>'
 
-    import_section_html = "" if is_readonly else f"""
-            <!-- SECTION IMPORTATION MASSIVE EXCEL/CSV -->
-            <div class="card shadow-sm mb-4">
-                <div class="card-header bg-dark text-white py-3">
-                    <h5 class="mb-0 fs-6 fw-bold"><i class="fa-solid fa-file-excel me-2 text-success"></i> {tr("import_title", current_lang)}</h5>
-                </div>
-                <div class="card-body p-4">
-                    <form action="/employees/import" method="POST" enctype="multipart/form-data" class="row g-3 align-items-center">
-                        <div class="col-md-8">
-                            <label class="form-label text-secondary small fw-bold">{tr("import_label", current_lang)}</label>
-                            <input type="file" class="form-control" name="file" accept=".xlsx, .xls, .csv" required>
-                            <div class="form-text">
-                                {tr("import_help", current_lang)} <code>badge</code>, <code>prenom</code>, <code>nom</code>, <code>departement</code>.
-                            </div>
-                        </div>
-                        <div class="col-md-4 d-flex align-items-end">
-                            <button type="submit" class="btn btn-success w-100 py-2 fw-semibold shadow-sm"><i class="fa-solid fa-file-import me-2"></i> {tr("import_btn", current_lang)}</button>
-                        </div>
-                    </form>
-                </div>
-            </div>
-    """
-
-    sched_form_html = "" if is_readonly else f"""
-                <div class="col-lg-5">
-                    <div class="card h-100">
-                        <div class="card-header bg-success text-white py-3">
-                            <h5 class="mb-0 fs-6 fw-bold"><i class="fa-solid fa-clock me-2"></i> {tr("sched_add_title", current_lang)}</h5>
-                        </div>
-                        <div class="card-body p-4">
-                            <form action="/schedules/add" method="POST">
-                                <div class="mb-3">
-                                    <label class="form-label text-secondary small fw-bold">{tr("sched_name", current_lang)}</label>
-                                    <input type="text" class="form-control" name="name" placeholder="{tr("sched_name_ph", current_lang)}" required>
-                                </div>
-                                <div class="row">
-                                    <div class="col-md-6 mb-3">
-                                        <label class="form-label text-secondary small fw-bold">{tr("sched_start", current_lang)}</label>
-                                        <input type="time" class="form-control" name="start_time" value="08:00" required>
-                                    </div>
-                                    <div class="col-md-6 mb-3">
-                                        <label class="form-label text-secondary small fw-bold">{tr("sched_end", current_lang)}</label>
-                                        <input type="time" class="form-control" name="end_time" value="17:00" required>
-                                    </div>
-                                </div>
-                                <div class="row">
-                                    <div class="col-md-6 mb-3">
-                                        <label class="form-label text-secondary small fw-bold">{tr("sched_sat_start", current_lang)}</label>
-                                        <input type="time" class="form-control" name="sat_start_time" value="11:00">
-                                    </div>
-                                    <div class="col-md-6 mb-3">
-                                        <label class="form-label text-secondary small fw-bold">{tr("sched_sat_end", current_lang)}</label>
-                                        <input type="time" class="form-control" name="sat_end_time" value="15:00">
-                                    </div>
-                                </div>
-                                <div class="mb-3">
-                                    <label class="form-label text-secondary small fw-bold">{tr("sched_tol", current_lang)}</label>
-                                    <input type="number" class="form-control" name="late_tolerance_minutes" value="30" required>
-                                </div>
-                                <button type="submit" class="btn btn-success w-100 py-2 fw-semibold shadow-sm"><i class="fa-solid fa-plus me-2"></i> {tr("sched_add_btn", current_lang)}</button>
-                            </form>
-                        </div>
-                    </div>
-                </div>
-    """
-
-    dev_add_form_html = "" if is_readonly else f"""
-                <div class="card-body bg-light border-bottom p-3">
-                    <form action="/devices/add" method="POST" class="row g-2 align-items-center">
-                        <div class="col-md-5">
-                            <input type="text" class="form-control form-control-sm" name="device_key" placeholder="{tr("dev_key_ph", current_lang)}" required>
-                        </div>
-                        <div class="col-md-5">
-                            <input type="text" class="form-control form-control-sm" name="friendly_name" placeholder="{tr("dev_name_ph", current_lang)}" required>
-                        </div>
-                        <div class="col-md-2">
-                            <button type="submit" class="btn btn-sm btn-primary w-100 fw-semibold"><i class="fa-solid fa-plus me-1"></i> {tr("add_btn", current_lang)}</button>
-                        </div>
-                    </form>
-                </div>
-    """
-
-    emp_add_form_html = "" if is_readonly else f"""
-                <div class="col-lg-4">
-                    <div class="card">
-                        <div class="card-header bg-primary text-white py-3">
-                            <h5 class="mb-0 fs-6 fw-bold"><i class="fa-solid fa-user-plus me-2"></i> {tr("emp_add_title", current_lang)}</h5>
-                        </div>
-                        <div class="card-body p-4">
-                            <form action="/employees/add" method="POST">
-                                <div class="mb-3">
-                                    <label class="form-label text-secondary small fw-bold">{tr("emp_badge", current_lang)}</label>
-                                    <input type="text" class="form-control" name="badge_or_card_id" placeholder="ex: 02132" required>
-                                </div>
-                                <div class="mb-3">
-                                    <label class="form-label text-secondary small fw-bold">{tr("emp_firstname", current_lang)}</label>
-                                    <input type="text" class="form-control" name="first_name" placeholder="ex: Jonathan" required>
-                                </div>
-                                <div class="mb-3">
-                                    <label class="form-label text-secondary small fw-bold">{tr("emp_lastname", current_lang)}</label>
-                                    <input type="text" class="form-control" name="last_name" placeholder="ex: Lukoki" required>
-                                </div>
-                                <div class="mb-3">
-                                    <label class="form-label text-secondary small fw-bold">{tr("emp_dept", current_lang)}</label>
-                                    <input type="text" class="form-control" name="department" placeholder="ex: IT">
-                                </div>
-                                <div class="mb-3">
-                                    <label class="form-label text-secondary small fw-bold">{tr("emp_sched", current_lang)}</label>
-                                    <select class="form-select" name="schedule_id">
-                                        {sched_options_html}
-                                    </select>
-                                </div>
-                                <button type="submit" class="btn btn-primary w-100 py-2 fw-semibold shadow-sm"><i class="fa-solid fa-check me-2"></i> {tr("emp_save_btn", current_lang)}</button>
-                            </form>
-                        </div>
-                    </div>
-                </div>
-    """
-
-    readonly_banner_html = "" if not is_readonly else f'<span class="badge bg-warning text-dark ms-2"><i class="fa-solid fa-eye me-1"></i> {tr("readonly_badge", current_lang)}</span>'
-    sched_col_cls = "col-12" if is_readonly else "col-lg-7"
-    emp_col_cls = "col-12" if is_readonly else "col-lg-8"
-    sched_th_action = "" if is_readonly else f'<th class="text-end pe-3">{tr("action", current_lang)}</th>'
-    dev_th_action = "" if is_readonly else f'<th class="text-end pe-3">{tr("action", current_lang)}</th>'
-    emp_th_action = "" if is_readonly else f'<th class="pe-3 text-end">{tr("emp_col_actions", current_lang)}</th>'
-
     html_content = f"""
     <!DOCTYPE html>
     <html lang="{current_lang}">
@@ -1485,13 +1429,6 @@ async def dashboard(request: Request, error: str = None, success: str = None, dr
             .page-link:hover {{
                 color: var(--hik-red);
             }}
-            .navbar {{
-                background: linear-gradient(135deg, #232527 0%, #3A3D40 100%) !important;
-                border-bottom: 3px solid #D71920;
-            }}
-            .bg-primary, .btn-primary {{ background-color: #D71920 !important; border-color: #D71920 !important; }}
-            .btn-primary:hover {{ background-color: #B01218 !important; border-color: #B01218 !important; }}
-            .text-primary {{ color: #D71920 !important; }}
             .card {{
                 border: none;
                 border-radius: 12px;
@@ -1818,7 +1755,6 @@ async def dashboard(request: Request, error: str = None, success: str = None, dr
                     }});
                 }});
 
-                // Pagination & Recherche Employés
                 const allRows = Array.from(document.querySelectorAll("#empTableBody tr.emp-row"));
                 const searchInput = document.getElementById("empSearchInput");
                 const pageSizeSelect = document.getElementById("empPageSize");
@@ -1916,7 +1852,7 @@ async def import_employees(file: UploadFile = File(...), drh_session: str = Cook
     if role == "supervisor":
         return RedirectResponse(url="/supervisor", status_code=303)
     if role == "viewer":
-        return RedirectResponse(url="/viewer-export" if role == "viewer" else "/summary", status_code=303)
+        return RedirectResponse(url="/viewer-export", status_code=303)
 
     conn = None
     try:
@@ -1998,7 +1934,8 @@ async def add_schedule(
     if role == "supervisor":
         return RedirectResponse(url="/supervisor", status_code=303)
     if role == "viewer":
-        return RedirectResponse(url="/viewer-export" if role == "viewer" else "/summary", status_code=303)
+        return RedirectResponse(url="/viewer-export", status_code=303)
+
     conn = None
     try:
         conn = get_db_connection()
@@ -2028,7 +1965,8 @@ async def delete_schedule(sched_id: int, drh_session: str = Cookie(None)):
     if role == "supervisor":
         return RedirectResponse(url="/supervisor", status_code=303)
     if role == "viewer":
-        return RedirectResponse(url="/viewer-export" if role == "viewer" else "/summary", status_code=303)
+        return RedirectResponse(url="/viewer-export", status_code=303)
+
     conn = None
     try:
         conn = get_db_connection()
@@ -2057,7 +1995,8 @@ async def add_device_manual(device_key: str = Form(...), friendly_name: str = Fo
     if role == "supervisor":
         return RedirectResponse(url="/supervisor", status_code=303)
     if role == "viewer":
-        return RedirectResponse(url="/viewer-export" if role == "viewer" else "/summary", status_code=303)
+        return RedirectResponse(url="/viewer-export", status_code=303)
+
     conn = None
     try:
         conn = get_db_connection()
@@ -2089,7 +2028,8 @@ async def rename_device(device_key: str = Form(...), friendly_name: str = Form(.
     if role == "supervisor":
         return RedirectResponse(url="/supervisor", status_code=303)
     if role == "viewer":
-        return RedirectResponse(url="/viewer-export" if role == "viewer" else "/summary", status_code=303)
+        return RedirectResponse(url="/viewer-export", status_code=303)
+
     conn = None
     try:
         conn = get_db_connection()
@@ -2120,7 +2060,7 @@ async def delete_device(device_key: str, drh_session: str = Cookie(None)):
     if role == "supervisor":
         return RedirectResponse(url="/supervisor", status_code=303)
     if role == "viewer":
-        return RedirectResponse(url="/viewer-export" if role == "viewer" else "/summary", status_code=303)
+        return RedirectResponse(url="/viewer-export", status_code=303)
 
     conn = None
     try:
@@ -2150,7 +2090,7 @@ async def delete_attendance_log(log_id: int, drh_session: str = Cookie(None)):
     if role == "supervisor":
         return RedirectResponse(url="/supervisor", status_code=303)
     if role == "viewer":
-        return RedirectResponse(url="/reports", status_code=303)
+        return RedirectResponse(url="/viewer-export", status_code=303)
 
     conn = None
     try:
@@ -2181,7 +2121,6 @@ async def attendance_reports(request: Request, start_date: str = None, end_date:
     if role == "viewer":
         return RedirectResponse(url="/viewer-export", status_code=303)
 
-    is_readonly = (role == "viewer")
     current_lang = get_lang(request, lang)
     unknown_label = tr("unknown", current_lang)
     reports = []
@@ -2194,6 +2133,8 @@ async def attendance_reports(request: Request, start_date: str = None, end_date:
     if not end_date:
         end_date = today_str
 
+    extended_end_date = (_parse_iso_date(end_date) + timedelta(days=1)).isoformat()
+
     conn = None
     try:
         conn = get_db_connection()
@@ -2204,15 +2145,7 @@ async def attendance_reports(request: Request, start_date: str = None, end_date:
             cursor.execute("SELECT DISTINCT device_id FROM attendance_raw_logs WHERE device_id IS NOT NULL ORDER BY device_id")
             devices = [{"key": row['device_id'], "name": mappings.get(row['device_id'], row['device_id'])} for row in cursor.fetchall()]
 
-            cursor.execute("""
-                SELECT es.badge_or_card_id, ws.start_time, ws.end_time, ws.late_tolerance_minutes
-                FROM employee_schedules es
-                JOIN work_schedules ws ON es.schedule_id = ws.id
-                ORDER BY ws.id ASC
-            """)
-            emp_scheds_lookup = {}
-            for srow in cursor.fetchall():
-                emp_scheds_lookup.setdefault(srow['badge_or_card_id'], []).append(srow)
+            emp_scheds_lookup = load_employee_schedules_map(cursor)
 
             base_query = """
                 SELECT
@@ -2233,43 +2166,24 @@ async def attendance_reports(request: Request, start_date: str = None, end_date:
                 WHERE DATE(l.punch_timestamp) BETWEEN %s AND %s
             """
 
-            params = [unknown_label, start_date, end_date]
+            params = [unknown_label, start_date, extended_end_date]
 
             if device_id and device_id != "ALL":
                 base_query += " AND l.device_id = %s"
                 params.append(device_id)
 
-            base_query += " ORDER BY l.punch_timestamp DESC"
+            base_query += " ORDER BY l.punch_timestamp ASC"
 
             cursor.execute(base_query, tuple(params))
             raw_logs = cursor.fetchall()
 
-            grouped = {}
-            for r in raw_logs:
-                key = (r['badge_or_card_id'], str(r['punch_date']), r['device_id'])
-                if key not in grouped:
-                    assigned_list = emp_scheds_lookup.get(r['badge_or_card_id'])
-                    if not assigned_list and r.get('schedule_start'):
-                        assigned_list = [{
-                            "start_time": r['schedule_start'],
-                            "end_time": r['schedule_end'],
-                            "late_tolerance_minutes": r['late_tolerance_minutes'],
-                        }]
-                    grouped[key] = {
-                        "badge_or_card_id": r['badge_or_card_id'],
-                        "first_name": r['first_name'],
-                        "last_name": r['last_name'],
-                        "assigned_schedules": assigned_list or [],
-                        "punch_date": r['punch_date'],
-                        "device_id": r['device_id'],
-                        "timestamps": []
-                    }
-                grouped[key]["timestamps"].append((r['id'], r['exact_punch']))
+            grouped = group_logs_by_shift(raw_logs, emp_scheds_lookup, start_date, end_date)
 
-            for key, data in grouped.items():
+            for key, data in sorted(grouped.items(), key=lambda kv: kv[1]["timestamps"][0][1], reverse=True):
                 sorted_ts = sorted(data["timestamps"], key=lambda x: x[1])
                 check_in_item = sorted_ts[0]
                 check_out_item = sorted_ts[-1] if len(sorted_ts) > 1 else None
+                last_dev = check_out_item[2] if check_out_item else check_in_item[2]
 
                 reports.append({
                     "badge_or_card_id": data["badge_or_card_id"],
@@ -2281,7 +2195,7 @@ async def attendance_reports(request: Request, start_date: str = None, end_date:
                     "check_in": check_in_item[1],
                     "check_out_id": check_out_item[0] if check_out_item else None,
                     "check_out": check_out_item[1] if check_out_item else None,
-                    "device_id": data["device_id"]
+                    "device_id": last_dev
                 })
 
         conn.close()
@@ -2305,25 +2219,33 @@ async def attendance_reports(request: Request, start_date: str = None, end_date:
 
             check_in_str = str(check_in).split(' ')[1] if check_in else '-'
             check_out_str = str(check_out).split(' ')[1] if check_out else '-'
+            if check_in and check_out and check_out.date() > check_in.date():
+                check_out_str = f"{check_out_str} (+1j)"
 
             del_id = row['check_out_id'] if row['check_out_id'] else row['check_in_id']
 
             p_date = row['punch_date'] if isinstance(row['punch_date'], date) else date.today()
-            sched_start, sched_end, tolerance = select_best_schedule(
-                row.get('assigned_schedules'), p_date, check_in, check_out
+            sched_start, sched_end, tolerance, is_overnight, sched_start_dt, sched_end_dt = get_employee_schedule(
+                row.get('assigned_schedules'), p_date, check_in
             )
+            max_arrival_dt = sched_start_dt + timedelta(minutes=tolerance)
 
             if not check_in or not check_out or check_in == check_out:
+                if check_in and check_in <= max_arrival_dt:
+                    arr_badge = f'<span class="badge bg-success text-white">{check_in_str}</span>'
+                else:
+                    arr_badge = f'<span class="badge bg-danger text-white">{tr("late", current_lang)} ({check_in_str})</span>'
+
                 report_rows_html += f"""
                             <tr>
                                 <td><strong>{row['punch_date']}</strong></td>
                                 <td><code>{row['badge_or_card_id']}</code></td>
                                 <td class="text-start ps-4 fw-semibold">{emp_name}</td>
-                                <td><span class="badge bg-danger text-white">{tr("late_missing", current_lang)} ({check_in_str})</span></td>
+                                <td>{arr_badge}</td>
                                 <td><span class="text-muted fst-italic">{tr("missing", current_lang)}</span></td>
                                 <td>-</td>
                                 <td><span class="badge bg-secondary">{dev_display}</span></td>
-                                <td><span class="badge bg-danger text-white">{tr("absent_inc", current_lang)}</span></td>
+                                <td><span class="badge bg-warning text-dark">{tr("absent_inc", current_lang)}</span></td>
                                 <td class="no-print">
                                     <a href="/reports/delete/{del_id}" class="btn btn-sm btn-outline-danger" title="{tr("action", current_lang)}" onclick="return confirm('{tr("punch_del_confirm", current_lang)}');"><i class="fa-solid fa-trash"></i></a>
                                 </td>
@@ -2331,17 +2253,14 @@ async def attendance_reports(request: Request, start_date: str = None, end_date:
                 """
                 continue
 
-            check_out_t = check_out.time()
-
-            duration = check_out - check_in
-            total_seconds = int(duration.total_seconds())
+            check_out_dt = check_out + timedelta(days=1) if (is_overnight and check_out < check_in) else check_out
+            total_seconds = _compute_worked_seconds(check_in, check_out, is_overnight)
             hours = total_seconds // 3600
             minutes = (total_seconds % 3600) // 60
             work_duration = f"{hours}h {minutes:02d}m"
 
-            max_arrival_dt = datetime.combine(p_date, sched_start) + timedelta(minutes=tolerance)
             is_arrival_valid = check_in <= max_arrival_dt
-            is_departure_valid = check_out_t >= sched_end
+            is_departure_valid = check_out_dt >= sched_end_dt
 
             if is_arrival_valid:
                 arr_badge = f'<span class="badge bg-success text-white">{check_in_str}</span>'
@@ -2422,51 +2341,12 @@ async def attendance_reports(request: Request, start_date: str = None, end_date:
                 background-color: var(--hik-red-dark) !important;
                 border-color: var(--hik-red-dark) !important;
             }}
-            .btn-outline-primary {{
-                color: var(--hik-red) !important;
-                border-color: var(--hik-red) !important;
-            }}
-            .btn-outline-primary:hover {{
-                background-color: var(--hik-red) !important;
-                color: #ffffff !important;
-            }}
             .bg-primary {{
                 background-color: var(--hik-red) !important;
-            }}
-            .bg-secondary, .bg-dark {{
-                background-color: var(--hik-grey) !important;
             }}
             .text-primary {{
                 color: var(--hik-red) !important;
             }}
-            .border-primary {{
-                border-color: var(--hik-red) !important;
-            }}
-            .nav-pills .nav-link {{
-                color: var(--hik-grey);
-            }}
-            .nav-pills .nav-link.active {{
-                background-color: var(--hik-red) !important;
-                color: #ffffff !important;
-            }}
-            .page-item.active .page-link {{
-                background-color: var(--hik-red) !important;
-                border-color: var(--hik-red) !important;
-                color: #ffffff !important;
-            }}
-            .page-link {{
-                color: var(--hik-grey);
-            }}
-            .page-link:hover {{
-                color: var(--hik-red);
-            }}
-            .navbar {{
-                background: linear-gradient(135deg, #232527 0%, #3A3D40 100%) !important;
-                border-bottom: 3px solid #D71920;
-            }}
-            .bg-primary, .btn-primary {{ background-color: #D71920 !important; border-color: #D71920 !important; }}
-            .btn-primary:hover {{ background-color: #B01218 !important; border-color: #B01218 !important; }}
-            .text-primary {{ color: #D71920 !important; }}
             .card {{
                 border: none;
                 border-radius: 12px;
@@ -2615,6 +2495,7 @@ async def export_reports_excel(request: Request, start_date: str = None, end_dat
     today_str = date.today().isoformat()
     start_date = start_date or today_str
     end_date = end_date or today_str
+    extended_end_date = (_parse_iso_date(end_date) + timedelta(days=1)).isoformat()
 
     conn = None
     try:
@@ -2623,18 +2504,11 @@ async def export_reports_excel(request: Request, start_date: str = None, end_dat
             cursor.execute("SELECT * FROM devices_mapping")
             mappings = {row['device_key']: row['friendly_name'] for row in cursor.fetchall()}
 
-            cursor.execute("""
-                SELECT es.badge_or_card_id, ws.start_time, ws.end_time, ws.late_tolerance_minutes
-                FROM employee_schedules es
-                JOIN work_schedules ws ON es.schedule_id = ws.id
-                ORDER BY ws.id ASC
-            """)
-            emp_scheds_lookup = {}
-            for srow in cursor.fetchall():
-                emp_scheds_lookup.setdefault(srow['badge_or_card_id'], []).append(srow)
+            emp_scheds_lookup = load_employee_schedules_map(cursor)
 
             base_query = """
                 SELECT
+                    l.id,
                     l.badge_or_card_id,
                     COALESCE(e.first_name, %s) as first_name,
                     COALESCE(e.last_name, '') as last_name,
@@ -2650,65 +2524,57 @@ async def export_reports_excel(request: Request, start_date: str = None, end_dat
                 LEFT JOIN work_schedules s ON e.schedule_id = s.id
                 WHERE DATE(l.punch_timestamp) BETWEEN %s AND %s
             """
-            params = [unknown_label, start_date, end_date]
+            params = [unknown_label, start_date, extended_end_date]
             if device_id and device_id != "ALL":
                 base_query += " AND l.device_id = %s"
                 params.append(device_id)
 
-            base_query += " ORDER BY l.punch_timestamp DESC"
+            base_query += " ORDER BY l.punch_timestamp ASC"
             cursor.execute(base_query, tuple(params))
             raw_logs = cursor.fetchall()
         conn.close()
 
-        grouped = {}
-        for r in raw_logs:
-            key = (r['badge_or_card_id'], str(r['punch_date']), r['device_id'])
-            if key not in grouped:
-                grouped[key] = {"timestamps": [], "row": r}
-            grouped[key]["timestamps"].append(r['exact_punch'])
+        grouped = group_logs_by_shift(raw_logs, emp_scheds_lookup, start_date, end_date)
 
         export_data = []
-        for key, info in grouped.items():
-            r = info["row"]
-            sorted_ts = sorted(info["timestamps"])
-            cin = sorted_ts[0]
-            cout = sorted_ts[-1] if len(sorted_ts) > 1 else None
+        for key, info in sorted(grouped.items(), key=lambda kv: kv[1]["timestamps"][0][1], reverse=True):
+            sorted_ts = sorted(info["timestamps"], key=lambda x: x[1])
+            cin = sorted_ts[0][1]
+            cout = sorted_ts[-1][1] if len(sorted_ts) > 1 else None
+            last_dev = sorted_ts[-1][2] if len(sorted_ts) > 1 else sorted_ts[0][2]
 
             cin_str = str(cin).split(' ')[1] if cin else '-'
             cout_str = str(cout).split(' ')[1] if cout else '-'
-            emp_name = f"{r['first_name']} {r['last_name']}".strip()
-            dev_display = mappings.get(r['device_id'], r['device_id'])
+            if cin and cout and cout.date() > cin.date():
+                cout_str = f"{cout_str} (+1j)"
+            emp_name = f"{info['first_name']} {info['last_name']}".strip()
+            dev_display = mappings.get(last_dev, last_dev)
 
-            p_date = r['punch_date'] if isinstance(r['punch_date'], date) else date.today()
-            assigned_list = emp_scheds_lookup.get(r['badge_or_card_id'])
-            if not assigned_list and r.get('schedule_start'):
-                assigned_list = [{
-                    "start_time": r['schedule_start'],
-                    "end_time": r['schedule_end'],
-                    "late_tolerance_minutes": r['late_tolerance_minutes'],
-                }]
-            sched_start, sched_end, tolerance = select_best_schedule(assigned_list, p_date, cin, cout)
+            p_date = info['punch_date'] if isinstance(info['punch_date'], date) else date.today()
+            sched_start, sched_end, tolerance, is_overnight, sched_start_dt, sched_end_dt = get_employee_schedule(
+                info['assigned_schedules'], p_date, cin
+            )
 
             if not cin or not cout or cin == cout:
                 work_duration = "-"
                 status = tr("absent_inc", current_lang)
             else:
-                duration = cout - cin
-                total_seconds = int(duration.total_seconds())
+                cout_dt = cout + timedelta(days=1) if (is_overnight and cout < cin) else cout
+                total_seconds = _compute_worked_seconds(cin, cout, is_overnight)
                 hrs = total_seconds // 3600
                 mins = (total_seconds % 3600) // 60
                 work_duration = f"{hrs}h {mins:02d}m"
-                max_arr = datetime.combine(p_date, sched_start) + timedelta(minutes=tolerance)
-                if cin <= max_arr and cout.time() >= sched_end:
+                max_arr = sched_start_dt + timedelta(minutes=tolerance)
+                if cin <= max_arr and cout_dt >= sched_end_dt:
                     status = tr("present_ok", current_lang)
                 else:
                     status = tr("non_compliant", current_lang)
 
             export_data.append({
-                tr("excel_col_date", current_lang): str(r['punch_date']),
-                tr("excel_col_badge", current_lang): r['badge_or_card_id'],
+                tr("excel_col_date", current_lang): str(p_date),
+                tr("excel_col_badge", current_lang): info['badge_or_card_id'],
                 tr("excel_col_emp", current_lang): emp_name,
-                tr("excel_col_dept", current_lang): r['department'],
+                tr("excel_col_dept", current_lang): info['department'],
                 tr("excel_col_in", current_lang): cin_str,
                 tr("excel_col_out", current_lang): cout_str,
                 tr("excel_col_hours", current_lang): work_duration,
@@ -2750,7 +2616,6 @@ async def attendance_summary(request: Request, start_date: str = None, end_date:
     if role == "viewer":
         return RedirectResponse(url="/viewer-export", status_code=303)
 
-    is_readonly = (role == "viewer")
     current_lang = get_lang(request, lang)
     unknown_label = tr("unknown", current_lang)
     summary_rows = []
@@ -2761,44 +2626,42 @@ async def attendance_summary(request: Request, start_date: str = None, end_date:
     if not end_date:
         end_date = today_str
 
+    extended_end_date = (_parse_iso_date(end_date) + timedelta(days=1)).isoformat()
+
     conn = None
     try:
         conn = get_db_connection()
         with conn.cursor() as cursor:
-            cursor.execute("""
-                SELECT es.badge_or_card_id, ws.start_time, ws.end_time, ws.late_tolerance_minutes
-                FROM employee_schedules es
-                JOIN work_schedules ws ON es.schedule_id = ws.id
-                ORDER BY ws.id ASC
-            """)
-            emp_scheds_lookup = {}
-            for srow in cursor.fetchall():
-                emp_scheds_lookup.setdefault(srow['badge_or_card_id'], []).append(srow)
+            emp_scheds_lookup = load_employee_schedules_map(cursor)
 
             query = """
                 SELECT
+                    l.id,
                     COALESCE(e.first_name, %s) as first_name,
                     COALESCE(e.last_name, '') as last_name,
+                    COALESCE(e.department, '-') as department,
                     l.badge_or_card_id,
                     s.start_time as schedule_start,
                     s.end_time as schedule_end,
                     s.late_tolerance_minutes,
-                    DATE(l.punch_timestamp) as p_date,
-                    MIN(l.punch_timestamp) as check_in,
-                    MAX(l.punch_timestamp) as check_out
+                    DATE(l.punch_timestamp) as punch_date,
+                    l.punch_timestamp as exact_punch,
+                    l.device_id
                 FROM attendance_raw_logs l
                 LEFT JOIN employees e ON l.badge_or_card_id = e.badge_or_card_id
                 LEFT JOIN work_schedules s ON e.schedule_id = s.id
                 WHERE DATE(l.punch_timestamp) BETWEEN %s AND %s
-                GROUP BY l.badge_or_card_id, DATE(l.punch_timestamp), e.first_name, e.last_name, s.start_time, s.end_time, s.late_tolerance_minutes
+                ORDER BY l.punch_timestamp ASC
             """
-            cursor.execute(query, (unknown_label, start_date, end_date))
+            cursor.execute(query, (unknown_label, start_date, extended_end_date))
             raw_logs = cursor.fetchall()
 
+            grouped_shifts = group_logs_by_shift(raw_logs, emp_scheds_lookup, start_date, end_date)
+
             emp_stats = {}
-            for row in raw_logs:
-                badge = row['badge_or_card_id']
-                name = f"{row['first_name']} {row['last_name']}".strip()
+            for _, info in grouped_shifts.items():
+                badge = info['badge_or_card_id']
+                name = f"{info['first_name']} {info['last_name']}".strip()
 
                 if badge not in emp_stats:
                     emp_stats[badge] = {
@@ -2809,22 +2672,18 @@ async def attendance_summary(request: Request, start_date: str = None, end_date:
                         "total_seconds": 0
                     }
 
-                cin = row['check_in']
-                cout = row['check_out']
-                p_date = row['p_date'] if isinstance(row['p_date'], date) else date.today()
-                assigned_list = emp_scheds_lookup.get(badge)
-                if not assigned_list and row.get('schedule_start'):
-                    assigned_list = [{
-                        "start_time": row['schedule_start'],
-                        "end_time": row['schedule_end'],
-                        "late_tolerance_minutes": row['late_tolerance_minutes'],
-                    }]
-                sched_start, _, tolerance = select_best_schedule(assigned_list, p_date, cin, cout)
+                sorted_ts = sorted(info["timestamps"], key=lambda x: x[1])
+                cin = sorted_ts[0][1]
+                cout = sorted_ts[-1][1] if len(sorted_ts) > 1 else None
+                p_date = info['punch_date'] if isinstance(info['punch_date'], date) else date.today()
+                _, _, tolerance, is_overnight, sched_start_dt, _ = get_employee_schedule(
+                    info['assigned_schedules'], p_date, cin
+                )
 
                 if not cin or not cout or cin == cout:
                     emp_stats[badge]["absent_days"] += 1
                 else:
-                    max_arrival_dt = datetime.combine(p_date, sched_start) + timedelta(minutes=tolerance)
+                    max_arrival_dt = sched_start_dt + timedelta(minutes=tolerance)
                     is_arr_valid = cin <= max_arrival_dt
 
                     if is_arr_valid:
@@ -2833,9 +2692,7 @@ async def attendance_summary(request: Request, start_date: str = None, end_date:
                         emp_stats[badge]["late_days"] += 1
                         emp_stats[badge]["present_days"] += 1
 
-                    duration = cout - cin
-                    if duration.total_seconds() > 0:
-                        emp_stats[badge]["total_seconds"] += int(duration.total_seconds())
+                    emp_stats[badge]["total_seconds"] += _compute_worked_seconds(cin, cout, is_overnight)
 
             for badge, data in emp_stats.items():
                 total_secs = data["total_seconds"]
@@ -2917,51 +2774,12 @@ async def attendance_summary(request: Request, start_date: str = None, end_date:
                 background-color: var(--hik-red-dark) !important;
                 border-color: var(--hik-red-dark) !important;
             }}
-            .btn-outline-primary {{
-                color: var(--hik-red) !important;
-                border-color: var(--hik-red) !important;
-            }}
-            .btn-outline-primary:hover {{
-                background-color: var(--hik-red) !important;
-                color: #ffffff !important;
-            }}
             .bg-primary {{
                 background-color: var(--hik-red) !important;
-            }}
-            .bg-secondary, .bg-dark {{
-                background-color: var(--hik-grey) !important;
             }}
             .text-primary {{
                 color: var(--hik-red) !important;
             }}
-            .border-primary {{
-                border-color: var(--hik-red) !important;
-            }}
-            .nav-pills .nav-link {{
-                color: var(--hik-grey);
-            }}
-            .nav-pills .nav-link.active {{
-                background-color: var(--hik-red) !important;
-                color: #ffffff !important;
-            }}
-            .page-item.active .page-link {{
-                background-color: var(--hik-red) !important;
-                border-color: var(--hik-red) !important;
-                color: #ffffff !important;
-            }}
-            .page-link {{
-                color: var(--hik-grey);
-            }}
-            .page-link:hover {{
-                color: var(--hik-red);
-            }}
-            .navbar {{
-                background: linear-gradient(135deg, #232527 0%, #3A3D40 100%) !important;
-                border-bottom: 3px solid #D71920;
-            }}
-            .bg-primary, .btn-primary {{ background-color: #D71920 !important; border-color: #D71920 !important; }}
-            .btn-primary:hover {{ background-color: #B01218 !important; border-color: #B01218 !important; }}
-            .text-primary {{ color: #D71920 !important; }}
             .card {{
                 border: none;
                 border-radius: 12px;
@@ -3102,46 +2920,43 @@ async def export_summary_excel(request: Request, start_date: str = None, end_dat
     today_str = date.today().isoformat()
     start_date = start_date or today_str
     end_date = end_date or today_str
+    extended_end_date = (_parse_iso_date(end_date) + timedelta(days=1)).isoformat()
 
     conn = None
     try:
         conn = get_db_connection()
         with conn.cursor() as cursor:
-            cursor.execute("""
-                SELECT es.badge_or_card_id, ws.start_time, ws.end_time, ws.late_tolerance_minutes
-                FROM employee_schedules es
-                JOIN work_schedules ws ON es.schedule_id = ws.id
-                ORDER BY ws.id ASC
-            """)
-            emp_scheds_lookup = {}
-            for srow in cursor.fetchall():
-                emp_scheds_lookup.setdefault(srow['badge_or_card_id'], []).append(srow)
+            emp_scheds_lookup = load_employee_schedules_map(cursor)
 
             query = """
                 SELECT
+                    l.id,
                     COALESCE(e.first_name, %s) as first_name,
                     COALESCE(e.last_name, '') as last_name,
+                    COALESCE(e.department, '-') as department,
                     l.badge_or_card_id,
                     s.start_time as schedule_start,
                     s.end_time as schedule_end,
                     s.late_tolerance_minutes,
-                    DATE(l.punch_timestamp) as p_date,
-                    MIN(l.punch_timestamp) as check_in,
-                    MAX(l.punch_timestamp) as check_out
+                    DATE(l.punch_timestamp) as punch_date,
+                    l.punch_timestamp as exact_punch,
+                    l.device_id
                 FROM attendance_raw_logs l
                 LEFT JOIN employees e ON l.badge_or_card_id = e.badge_or_card_id
                 LEFT JOIN work_schedules s ON e.schedule_id = s.id
                 WHERE DATE(l.punch_timestamp) BETWEEN %s AND %s
-                GROUP BY l.badge_or_card_id, DATE(l.punch_timestamp), e.first_name, e.last_name, s.start_time, s.end_time, s.late_tolerance_minutes
+                ORDER BY l.punch_timestamp ASC
             """
-            cursor.execute(query, (unknown_label, start_date, end_date))
+            cursor.execute(query, (unknown_label, start_date, extended_end_date))
             raw_logs = cursor.fetchall()
         conn.close()
 
+        grouped_shifts = group_logs_by_shift(raw_logs, emp_scheds_lookup, start_date, end_date)
+
         emp_stats = {}
-        for row in raw_logs:
-            badge = row['badge_or_card_id']
-            name = f"{row['first_name']} {row['last_name']}".strip()
+        for _, info in grouped_shifts.items():
+            badge = info['badge_or_card_id']
+            name = f"{info['first_name']} {info['last_name']}".strip()
 
             if badge not in emp_stats:
                 emp_stats[badge] = {
@@ -3152,31 +2967,25 @@ async def export_summary_excel(request: Request, start_date: str = None, end_dat
                     "total_seconds": 0
                 }
 
-            cin = row['check_in']
-            cout = row['check_out']
-            p_date = row['p_date'] if isinstance(row['p_date'], date) else date.today()
-            assigned_list = emp_scheds_lookup.get(badge)
-            if not assigned_list and row.get('schedule_start'):
-                assigned_list = [{
-                    "start_time": row['schedule_start'],
-                    "end_time": row['schedule_end'],
-                    "late_tolerance_minutes": row['late_tolerance_minutes'],
-                }]
-            sched_start, _, tolerance = select_best_schedule(assigned_list, p_date, cin, cout)
+            sorted_ts = sorted(info["timestamps"], key=lambda x: x[1])
+            cin = sorted_ts[0][1]
+            cout = sorted_ts[-1][1] if len(sorted_ts) > 1 else None
+            p_date = info['punch_date'] if isinstance(info['punch_date'], date) else date.today()
+            _, _, tolerance, is_overnight, sched_start_dt, _ = get_employee_schedule(
+                info['assigned_schedules'], p_date, cin
+            )
 
             if not cin or not cout or cin == cout:
                 emp_stats[badge]["absent_days"] += 1
             else:
-                max_arr = datetime.combine(p_date, sched_start) + timedelta(minutes=tolerance)
+                max_arr = sched_start_dt + timedelta(minutes=tolerance)
                 if cin <= max_arr:
                     emp_stats[badge]["present_days"] += 1
                 else:
                     emp_stats[badge]["late_days"] += 1
                     emp_stats[badge]["present_days"] += 1
 
-                duration = cout - cin
-                if duration.total_seconds() > 0:
-                    emp_stats[badge]["total_seconds"] += int(duration.total_seconds())
+                emp_stats[badge]["total_seconds"] += _compute_worked_seconds(cin, cout, is_overnight)
 
         export_summary = []
         for badge, data in emp_stats.items():
@@ -3230,7 +3039,7 @@ async def add_employee(
     if role == "supervisor":
         return RedirectResponse(url="/supervisor", status_code=303)
     if role == "viewer":
-        return RedirectResponse(url="/viewer-export" if role == "viewer" else "/summary", status_code=303)
+        return RedirectResponse(url="/viewer-export", status_code=303)
 
     clean_badge = badge_or_card_id.strip()
     primary_sched_id = schedule_ids[0] if schedule_ids else None
@@ -3286,7 +3095,7 @@ async def delete_employee(badge_id: str, drh_session: str = Cookie(None)):
     if role == "supervisor":
         return RedirectResponse(url="/supervisor", status_code=303)
     if role == "viewer":
-        return RedirectResponse(url="/viewer-export" if role == "viewer" else "/summary", status_code=303)
+        return RedirectResponse(url="/viewer-export", status_code=303)
 
     conn = None
     try:
@@ -3317,7 +3126,7 @@ async def edit_employee_page(request: Request, badge_id: str, drh_session: str =
     if role == "supervisor":
         return RedirectResponse(url="/supervisor", status_code=303)
     if role == "viewer":
-        return RedirectResponse(url="/viewer-export" if role == "viewer" else "/summary", status_code=303)
+        return RedirectResponse(url="/viewer-export", status_code=303)
 
     current_lang = get_lang(request, lang)
     employee = None
@@ -3448,7 +3257,7 @@ async def update_employee(
     if role == "supervisor":
         return RedirectResponse(url="/supervisor", status_code=303)
     if role == "viewer":
-        return RedirectResponse(url="/viewer-export" if role == "viewer" else "/summary", status_code=303)
+        return RedirectResponse(url="/viewer-export", status_code=303)
 
     is_active_bool = True if is_active == "true" else False
     new_badge = badge_or_card_id.strip()
@@ -3512,7 +3321,6 @@ async def receive_attendance(request: Request):
         if query_dev:
             device_id = f"Terminal_{query_dev.strip()}"
 
-        # Extraire le bloc JSON même s'il est encapsulé dans multipart/form-data (--MIME_boundary)
         json_match = re.search(r'\{[\s\S]*\}', raw_text)
         json_str = json_match.group(0) if json_match else raw_text
 
@@ -3541,7 +3349,6 @@ async def receive_attendance(request: Request):
                         device_id = val
                         break
 
-            # Priorité absolue à AccessControllerEvent.employeeNoString puis employeeNo
             acs_event = data.get("AccessControllerEvent") if isinstance(data, dict) else None
             if isinstance(acs_event, dict) and acs_event.get("employeeNoString") is not None and str(acs_event["employeeNoString"]).strip() != "":
                 employee_no = str(acs_event["employeeNoString"]).strip()
@@ -3577,7 +3384,6 @@ async def receive_attendance(request: Request):
                     employee_no = match.group(1).strip()
                     break
 
-        # Ignorer les identifiants non signés 64-bit / faux cardNo ou matricules invalides
         if (
             employee_no == "UNKNOWN"
             or not employee_no
