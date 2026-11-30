@@ -273,7 +273,8 @@ TRANSLATIONS = {
         "employee": "Employé",
         "arrival": "Arrivée",
         "departure": "Départ",
-        "hours": "Heures",
+        "hours": "Heures Service",
+        "overtime": "Heures Sup.",
         "device": "Terminal",
         "status": "Statut de Conformité",
         "action": "Action",
@@ -296,7 +297,8 @@ TRANSLATIONS = {
         "sum_present_days": "Jours Présents",
         "sum_absent_days": "Jours Absents",
         "sum_late_days": "Jours en Retard",
-        "sum_worked_hours": "Heures Travaillées",
+        "sum_worked_hours": "Heures de Service",
+        "sum_overtime_hours": "Heures Supplémentaires",
         "export_summary_excel": "Résumé d'exportation (.xlsx)",
         "unknown": "Inconnu",
         "excel_sheet_rep": "Rapport Pointage",
@@ -307,8 +309,10 @@ TRANSLATIONS = {
         "excel_col_dept": "Département",
         "excel_col_in": "Arrivée",
         "excel_col_out": "Départ",
-        "excel_col_hours": "Heures Travaillées",
-        "excel_col_total_hours": "Total Heures Travaillées",
+        "excel_col_hours": "Heures de Service",
+        "excel_col_overtime": "Heures Supplémentaires",
+        "excel_col_total_hours": "Total Heures de Service",
+        "excel_col_total_overtime": "Total Heures Supplémentaires",
         "excel_col_dev": "Terminal",
         "excel_col_status": "Statut",
         "excel_col_present": "Jours Présents",
@@ -416,7 +420,8 @@ TRANSLATIONS = {
         "employee": "Employee",
         "arrival": "Check-in",
         "departure": "Check-out",
-        "hours": "Hours",
+        "hours": "Service Hours",
+        "overtime": "Overtime",
         "device": "Device",
         "status": "Compliance Status",
         "action": "Action",
@@ -439,7 +444,8 @@ TRANSLATIONS = {
         "sum_present_days": "Present Days",
         "sum_absent_days": "Absent Days",
         "sum_late_days": "Late Days",
-        "sum_worked_hours": "Worked Hours",
+        "sum_worked_hours": "Service Hours",
+        "sum_overtime_hours": "Overtime Hours",
         "export_summary_excel": "Export Summary (.xlsx)",
         "unknown": "Unknown",
         "excel_sheet_rep": "Attendance Report",
@@ -450,8 +456,10 @@ TRANSLATIONS = {
         "excel_col_dept": "Department",
         "excel_col_in": "Check-in",
         "excel_col_out": "Check-out",
-        "excel_col_hours": "Worked Hours",
-        "excel_col_total_hours": "Total Worked Hours",
+        "excel_col_hours": "Service Hours",
+        "excel_col_overtime": "Overtime Hours",
+        "excel_col_total_hours": "Total Service Hours",
+        "excel_col_total_overtime": "Total Overtime Hours",
         "excel_col_dev": "Device",
         "excel_col_status": "Status",
         "excel_col_present": "Present Days",
@@ -646,7 +654,7 @@ def init_database_tables():
 
 
 # ---------------------------------------------------------------------------
-# LOGIQUE HORAIRE PAR EMPLOYÉ (MATIN/JOUR vs SOIR/NUIT)
+# LOGIQUE HORAIRE PAR EMPLOYÉ (MATIN/JOUR vs SOIR/NUIT) & HEURES SUPPLÉMENTAIRES
 # ---------------------------------------------------------------------------
 def _coerce_time(val, default_t: time) -> time:
     if isinstance(val, time):
@@ -715,9 +723,6 @@ def get_employee_schedule(schedules_list, p_date: date, check_in_dt: datetime = 
         s_dt, e_dt = get_schedule_bounds(d_obj, st, et, check_in_dt)
         return (st, et, tol, is_overnight_schedule(st, et), s_dt, e_dt)
 
-    # Plusieurs horaires assignés à cet employé : privilégier ceux dont l'heure d'arrivée
-    # est dans la fenêtre (jusqu'à 2h avant le début jusqu'à la fin de tolérance de retard),
-    # puis à défaut le début d'horaire le plus proche de check_in_dt.
     in_window_candidates = []
     fallback_candidates = []
 
@@ -801,13 +806,10 @@ def group_logs_by_shift(raw_logs, emp_scheds_lookup, start_date_str: str = None,
         if overnight_scheds:
             prev_day = p_date - timedelta(days=1)
             prev_key = (badge, str(prev_day))
-            # 1) Si un shift du soir a commencé la veille (J-1) et n'a pas encore de sortie
             if prev_key in grouped and len(grouped[prev_key]["timestamps"]) == 1:
                 prev_in = grouped[prev_key]["timestamps"][0][1]
                 if 0 < (ts - prev_in).total_seconds() <= 18 * 3600:
                     shift_date = prev_day
-            # 2) Ou si l'employé n'a QUE des horaires de nuit/soir et pointe le matin
-            #    (sortie orpheline dont l'entrée est hors de la plage filtrée)
             elif len(overnight_scheds) == len(assigned_list):
                 max_end_t = max(
                     _coerce_time(s.get("end_time"), time(7, 30)) for s in overnight_scheds
@@ -841,11 +843,42 @@ def group_logs_by_shift(raw_logs, emp_scheds_lookup, start_date_str: str = None,
     return grouped
 
 
-def _compute_worked_seconds(check_in: datetime, check_out: datetime, is_overnight: bool) -> int:
+def compute_service_and_overtime(
+    check_in: datetime,
+    check_out: datetime,
+    sched_start_dt: datetime,
+    sched_end_dt: datetime,
+    is_overnight: bool
+) -> tuple[int, int]:
+    """
+    Calcule en secondes :
+    - service_seconds : uniquement la durée effectuée DANS la plage [sched_start_dt, sched_end_dt].
+    - overtime_seconds : la durée effectuée EN DEHORS de la plage officielle (avant sched_start_dt et/ou après sched_end_dt).
+    """
     check_out_dt = check_out
     if is_overnight and check_out_dt < check_in:
         check_out_dt = check_out_dt + timedelta(days=1)
-    return max(0, int((check_out_dt - check_in).total_seconds()))
+
+    if check_out_dt <= check_in:
+        return 0, 0
+
+    # 1) Heures de service : strictement bornées par [sched_start_dt, sched_end_dt]
+    effective_start = max(check_in, sched_start_dt)
+    effective_end = min(check_out_dt, sched_end_dt)
+    service_seconds = max(0, int((effective_end - effective_start).total_seconds()))
+
+    # 2) Heures supplémentaires : dépassement avant l'heure de début + dépassement après l'heure de fin
+    early_overtime = max(0, int((min(check_out_dt, sched_start_dt) - check_in).total_seconds()))
+    late_overtime = max(0, int((check_out_dt - max(check_in, sched_end_dt)).total_seconds()))
+    overtime_seconds = early_overtime + late_overtime
+
+    return service_seconds, overtime_seconds
+
+
+def format_duration_hm(total_seconds: int) -> str:
+    hrs = total_seconds // 3600
+    mins = (total_seconds % 3600) // 60
+    return f"{hrs}h {mins:02d}m"
 
 
 @app.on_event("startup")
@@ -2244,6 +2277,7 @@ async def attendance_reports(request: Request, start_date: str = None, end_date:
                                 <td>{arr_badge}</td>
                                 <td><span class="text-muted fst-italic">{tr("missing", current_lang)}</span></td>
                                 <td>-</td>
+                                <td>-</td>
                                 <td><span class="badge bg-secondary">{dev_display}</span></td>
                                 <td><span class="badge bg-warning text-dark">{tr("absent_inc", current_lang)}</span></td>
                                 <td class="no-print">
@@ -2254,10 +2288,16 @@ async def attendance_reports(request: Request, start_date: str = None, end_date:
                 continue
 
             check_out_dt = check_out + timedelta(days=1) if (is_overnight and check_out < check_in) else check_out
-            total_seconds = _compute_worked_seconds(check_in, check_out, is_overnight)
-            hours = total_seconds // 3600
-            minutes = (total_seconds % 3600) // 60
-            work_duration = f"{hours}h {minutes:02d}m"
+            service_seconds, overtime_seconds = compute_service_and_overtime(
+                check_in, check_out, sched_start_dt, sched_end_dt, is_overnight
+            )
+            work_duration = format_duration_hm(service_seconds)
+            overtime_duration = format_duration_hm(overtime_seconds) if overtime_seconds > 0 else "0h 00m"
+            ot_badge = (
+                f'<span class="badge bg-info bg-opacity-10 text-primary fw-bold">+{overtime_duration}</span>'
+                if overtime_seconds > 0
+                else '<span class="text-muted small">0h 00m</span>'
+            )
 
             is_arrival_valid = check_in <= max_arrival_dt
             is_departure_valid = check_out_dt >= sched_end_dt
@@ -2285,6 +2325,7 @@ async def attendance_reports(request: Request, start_date: str = None, end_date:
                                 <td>{arr_badge}</td>
                                 <td>{dep_badge}</td>
                                 <td><strong>{work_duration}</strong></td>
+                                <td>{ot_badge}</td>
                                 <td><span class="badge bg-light text-dark border">{dev_display}</span></td>
                                 <td>{global_status}</td>
                                 <td class="no-print">
@@ -2295,7 +2336,7 @@ async def attendance_reports(request: Request, start_date: str = None, end_date:
     else:
         report_rows_html = f"""
                             <tr>
-                                <td colspan="9" class="text-center py-4 text-muted">{tr("rep_none", current_lang)}</td>
+                                <td colspan="10" class="text-center py-4 text-muted">{tr("rep_none", current_lang)}</td>
                             </tr>
         """
 
@@ -2464,6 +2505,7 @@ async def attendance_reports(request: Request, start_date: str = None, end_date:
                                     <th>{tr("arrival", current_lang)}</th>
                                     <th>{tr("departure", current_lang)}</th>
                                     <th>{tr("hours", current_lang)}</th>
+                                    <th>{tr("overtime", current_lang)}</th>
                                     <th>{tr("device", current_lang)}</th>
                                     <th>{tr("status", current_lang)}</th>
                                     <th class="no-print">{tr("action", current_lang)}</th>
@@ -2557,13 +2599,15 @@ async def export_reports_excel(request: Request, start_date: str = None, end_dat
 
             if not cin or not cout or cin == cout:
                 work_duration = "-"
+                overtime_duration = "-"
                 status = tr("absent_inc", current_lang)
             else:
                 cout_dt = cout + timedelta(days=1) if (is_overnight and cout < cin) else cout
-                total_seconds = _compute_worked_seconds(cin, cout, is_overnight)
-                hrs = total_seconds // 3600
-                mins = (total_seconds % 3600) // 60
-                work_duration = f"{hrs}h {mins:02d}m"
+                service_seconds, overtime_seconds = compute_service_and_overtime(
+                    cin, cout, sched_start_dt, sched_end_dt, is_overnight
+                )
+                work_duration = format_duration_hm(service_seconds)
+                overtime_duration = format_duration_hm(overtime_seconds)
                 max_arr = sched_start_dt + timedelta(minutes=tolerance)
                 if cin <= max_arr and cout_dt >= sched_end_dt:
                     status = tr("present_ok", current_lang)
@@ -2578,6 +2622,7 @@ async def export_reports_excel(request: Request, start_date: str = None, end_dat
                 tr("excel_col_in", current_lang): cin_str,
                 tr("excel_col_out", current_lang): cout_str,
                 tr("excel_col_hours", current_lang): work_duration,
+                tr("excel_col_overtime", current_lang): overtime_duration,
                 tr("excel_col_dev", current_lang): dev_display,
                 tr("excel_col_status", current_lang): status
             })
@@ -2669,14 +2714,15 @@ async def attendance_summary(request: Request, start_date: str = None, end_date:
                         "present_days": 0,
                         "late_days": 0,
                         "absent_days": 0,
-                        "total_seconds": 0
+                        "service_seconds": 0,
+                        "overtime_seconds": 0
                     }
 
                 sorted_ts = sorted(info["timestamps"], key=lambda x: x[1])
                 cin = sorted_ts[0][1]
                 cout = sorted_ts[-1][1] if len(sorted_ts) > 1 else None
                 p_date = info['punch_date'] if isinstance(info['punch_date'], date) else date.today()
-                _, _, tolerance, is_overnight, sched_start_dt, _ = get_employee_schedule(
+                _, _, tolerance, is_overnight, sched_start_dt, sched_end_dt = get_employee_schedule(
                     info['assigned_schedules'], p_date, cin
                 )
 
@@ -2692,13 +2738,22 @@ async def attendance_summary(request: Request, start_date: str = None, end_date:
                         emp_stats[badge]["late_days"] += 1
                         emp_stats[badge]["present_days"] += 1
 
-                    emp_stats[badge]["total_seconds"] += _compute_worked_seconds(cin, cout, is_overnight)
+                    srv_secs, ot_secs = compute_service_and_overtime(
+                        cin, cout, sched_start_dt, sched_end_dt, is_overnight
+                    )
+                    emp_stats[badge]["service_seconds"] += srv_secs
+                    emp_stats[badge]["overtime_seconds"] += ot_secs
 
             for badge, data in emp_stats.items():
-                total_secs = data["total_seconds"]
-                hrs = total_secs // 3600
-                mins = (total_secs % 3600) // 60
-                formatted_hours = f"0 h {mins:02d} min" if hrs == 0 else f"{hrs}h {mins:02d} min"
+                srv_secs = data["service_seconds"]
+                s_hrs = srv_secs // 3600
+                s_mins = (srv_secs % 3600) // 60
+                formatted_service = f"0 h {s_mins:02d} min" if s_hrs == 0 else f"{s_hrs}h {s_mins:02d} min"
+
+                ot_secs = data["overtime_seconds"]
+                o_hrs = ot_secs // 3600
+                o_mins = (ot_secs % 3600) // 60
+                formatted_overtime = f"0 h {o_mins:02d} min" if o_hrs == 0 else f"{o_hrs}h {o_mins:02d} min"
 
                 summary_rows.append({
                     "badge": badge,
@@ -2706,7 +2761,9 @@ async def attendance_summary(request: Request, start_date: str = None, end_date:
                     "present_days": data["present_days"],
                     "late_days": data["late_days"],
                     "absent_days": data["absent_days"],
-                    "worked_hours": formatted_hours
+                    "worked_hours": formatted_service,
+                    "overtime_hours": formatted_overtime,
+                    "has_overtime": ot_secs > 0
                 })
 
         conn.close()
@@ -2722,19 +2779,25 @@ async def attendance_summary(request: Request, start_date: str = None, end_date:
     summary_table_rows = ""
     if summary_rows:
         for row in summary_rows:
+            ot_cell = (
+                f'<span class="badge bg-info bg-opacity-10 text-primary fw-bold">+{row["overtime_hours"]}</span>'
+                if row["has_overtime"]
+                else f'<span class="text-muted">{row["overtime_hours"]}</span>'
+            )
             summary_table_rows += f"""
                                 <tr>
                                     <td class="text-start ps-4 fw-semibold">{row['employee']}</td>
                                     <td><span class="badge bg-success bg-opacity-10 text-success">{row['present_days']}</span></td>
                                     <td><span class="badge bg-danger bg-opacity-10 text-danger">{row['absent_days']}</span></td>
                                     <td><span class="badge bg-warning bg-opacity-20 text-dark">{row['late_days']}</span></td>
-                                    <td class="pe-4 fw-bold text-primary">{row['worked_hours']}</td>
+                                    <td class="fw-bold text-primary">{row['worked_hours']}</td>
+                                    <td class="pe-4">{ot_cell}</td>
                                 </tr>
             """
     else:
         summary_table_rows = f"""
                                 <tr>
-                                    <td colspan="5" class="text-center py-4 text-muted">{tr("sum_none", current_lang)}</td>
+                                    <td colspan="6" class="text-center py-4 text-muted">{tr("sum_none", current_lang)}</td>
                                 </tr>
         """
 
@@ -2889,7 +2952,8 @@ async def attendance_summary(request: Request, start_date: str = None, end_date:
                                     <th>{tr("sum_present_days", current_lang)}</th>
                                     <th>{tr("sum_absent_days", current_lang)}</th>
                                     <th>{tr("sum_late_days", current_lang)}</th>
-                                    <th class="pe-4">{tr("sum_worked_hours", current_lang)}</th>
+                                    <th>{tr("sum_worked_hours", current_lang)}</th>
+                                    <th class="pe-4">{tr("sum_overtime_hours", current_lang)}</th>
                                 </tr>
                             </thead>
                             <tbody>
@@ -2964,14 +3028,15 @@ async def export_summary_excel(request: Request, start_date: str = None, end_dat
                     "present_days": 0,
                     "late_days": 0,
                     "absent_days": 0,
-                    "total_seconds": 0
+                    "service_seconds": 0,
+                    "overtime_seconds": 0
                 }
 
             sorted_ts = sorted(info["timestamps"], key=lambda x: x[1])
             cin = sorted_ts[0][1]
             cout = sorted_ts[-1][1] if len(sorted_ts) > 1 else None
             p_date = info['punch_date'] if isinstance(info['punch_date'], date) else date.today()
-            _, _, tolerance, is_overnight, sched_start_dt, _ = get_employee_schedule(
+            _, _, tolerance, is_overnight, sched_start_dt, sched_end_dt = get_employee_schedule(
                 info['assigned_schedules'], p_date, cin
             )
 
@@ -2985,19 +3050,22 @@ async def export_summary_excel(request: Request, start_date: str = None, end_dat
                     emp_stats[badge]["late_days"] += 1
                     emp_stats[badge]["present_days"] += 1
 
-                emp_stats[badge]["total_seconds"] += _compute_worked_seconds(cin, cout, is_overnight)
+                srv_secs, ot_secs = compute_service_and_overtime(
+                    cin, cout, sched_start_dt, sched_end_dt, is_overnight
+                )
+                emp_stats[badge]["service_seconds"] += srv_secs
+                emp_stats[badge]["overtime_seconds"] += ot_secs
 
         export_summary = []
         for badge, data in emp_stats.items():
-            hrs = data["total_seconds"] // 3600
-            mins = (data["total_seconds"] % 3600) // 60
             export_summary.append({
                 tr("excel_col_badge", current_lang): badge,
                 tr("excel_col_emp", current_lang): data["name"],
                 tr("excel_col_present", current_lang): data["present_days"],
                 tr("excel_col_absent", current_lang): data["absent_days"],
                 tr("excel_col_late", current_lang): data["late_days"],
-                tr("excel_col_total_hours", current_lang): f"{hrs}h {mins:02d}m"
+                tr("excel_col_total_hours", current_lang): format_duration_hm(data["service_seconds"]),
+                tr("excel_col_total_overtime", current_lang): format_duration_hm(data["overtime_seconds"])
             })
 
         df = pd.DataFrame(export_summary)
