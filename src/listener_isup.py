@@ -772,65 +772,50 @@ def is_overnight_schedule(start_t: time, end_t: time) -> bool:
     return end_t <= start_t
 
 
-def get_schedule_bounds(p_date: date, start_t: time, end_t: time, check_in_dt: datetime = None):
+# Règles d'affectation des pointages aux horaires (ajustables)
+EARLY_ARRIVAL_WINDOW = timedelta(hours=4)   # arrivée acceptée jusqu'à 4h avant le début
+MAX_LATE_DEPARTURE = timedelta(hours=8)     # sortie acceptée jusqu'à 8h après la fin
+DUPLICATE_PUNCH_WINDOW = timedelta(minutes=5)  # double badgeage ignoré
+
+
+def build_shift(sched: dict, shift_date: date) -> dict:
+    """Construit l'occurrence d'un horaire pour une date de début donnée."""
+    st = _coerce_time(sched.get("start_time"), time(8, 0))
+    et = _coerce_time(sched.get("end_time"), time(17, 0))
+    tol = sched.get("late_tolerance_minutes")
+    overnight = is_overnight_schedule(st, et)
+    end_date = shift_date + timedelta(days=1) if overnight else shift_date
+    return {
+        "date": shift_date,
+        "start": datetime.combine(shift_date, st),
+        "end": datetime.combine(end_date, et),
+        "tolerance": 30 if tol is None else tol,
+        "is_overnight": overnight,
+    }
+
+
+def match_shift(schedules_list, ts: datetime) -> dict:
     """
-    Calcule les bornes (start_dt, end_dt) d'un horaire pour une journée donnée.
-    Pour un horaire de nuit/soir (end_t <= start_t), l'heure de fin est sur le jour suivant.
-    Si l'arrivée a lieu tôt le matin (ex. entre 00:00 et end_t), vérifie si le shift a débuté la veille.
+    Choisit l'horaire (et sa date de début) auquel appartient un premier pointage.
+    1) Parmi les horaires dont la plage [début - 4h, fin[ contient le pointage : le début le plus proche.
+    2) Sinon : l'horaire dont la plage officielle est la plus proche.
     """
-    start_dt = datetime.combine(p_date, start_t)
-    if is_overnight_schedule(start_t, end_t):
-        if check_in_dt and check_in_dt.time() <= end_t:
-            prev_start = start_dt - timedelta(days=1)
-            if abs((check_in_dt - prev_start).total_seconds()) < abs((check_in_dt - start_dt).total_seconds()):
-                start_dt = prev_start
-        end_dt = datetime.combine(start_dt.date() + timedelta(days=1), end_t)
-    else:
-        end_dt = datetime.combine(p_date, end_t)
-    return start_dt, end_dt
+    scheds = schedules_list or [{"start_time": time(8, 0), "end_time": time(17, 0)}]
+    shifts = [
+        build_shift(s, ts.date() + timedelta(days=offset))
+        for s in scheds
+        for offset in (-1, 0, 1)
+    ]
+    covering = [x for x in shifts if x["start"] - EARLY_ARRIVAL_WINDOW <= ts < x["end"]]
+    if covering:
+        return min(covering, key=lambda x: abs(ts - x["start"]))
+    return min(shifts, key=lambda x: max(x["start"] - ts, ts - x["end"]))
 
 
-def get_employee_schedule(schedules_list, p_date: date, check_in_dt: datetime = None):
-    """
-    Calcule les paramètres horaires UNIQUEMENT à partir des horaires attribués à l'employé.
-    Retourne (start_time, end_time, tolerance_minutes, is_overnight, start_dt, end_dt).
-    """
-    d_obj = p_date if isinstance(p_date, date) else date.today()
-
-    if not schedules_list:
-        st, et, tol = time(8, 0), time(17, 0), 30
-        s_dt, e_dt = get_schedule_bounds(d_obj, st, et, check_in_dt)
-        return (st, et, tol, False, s_dt, e_dt)
-
-    if len(schedules_list) == 1 or not check_in_dt:
-        s = schedules_list[0]
-        st = _coerce_time(s.get("start_time"), time(8, 0))
-        et = _coerce_time(s.get("end_time"), time(17, 0))
-        tol = s.get("late_tolerance_minutes") if s.get("late_tolerance_minutes") is not None else 30
-        s_dt, e_dt = get_schedule_bounds(d_obj, st, et, check_in_dt)
-        return (st, et, tol, is_overnight_schedule(st, et), s_dt, e_dt)
-
-    in_window_candidates = []
-    fallback_candidates = []
-
-    for s in schedules_list:
-        st = _coerce_time(s.get("start_time"), time(8, 0))
-        et = _coerce_time(s.get("end_time"), time(17, 0))
-        tol = s.get("late_tolerance_minutes") if s.get("late_tolerance_minutes") is not None else 30
-        overnight = is_overnight_schedule(st, et)
-        s_dt, e_dt = get_schedule_bounds(d_obj, st, et, check_in_dt)
-        diff_sec = abs((check_in_dt - s_dt).total_seconds())
-        max_arr_dt = s_dt + timedelta(minutes=tol)
-
-        entry = (diff_sec, st, et, tol, overnight, s_dt, e_dt)
-        fallback_candidates.append(entry)
-        if (s_dt - timedelta(hours=2)) <= check_in_dt <= max_arr_dt:
-            in_window_candidates.append(entry)
-
-    pool = in_window_candidates if in_window_candidates else fallback_candidates
-    pool.sort(key=lambda x: x[0])
-    _, st, et, tol, overnight, s_dt, e_dt = pool[0]
-    return (st, et, tol, overnight, s_dt, e_dt)
+def shift_departure_limit(shift: dict) -> datetime:
+    """Dernier instant où un pointage peut encore appartenir à ce shift."""
+    next_arrival = shift["start"] + timedelta(days=1) - EARLY_ARRIVAL_WINDOW
+    return min(shift["end"] + MAX_LATE_DEPARTURE, next_arrival)
 
 
 def load_employee_schedules_map(cursor) -> dict:
@@ -877,63 +862,46 @@ def load_employee_pay_map(cursor) -> dict:
 
 def group_logs_by_shift(raw_logs, emp_scheds_lookup, start_date_str: str = None, end_date_str: str = None):
     """
-    Regroupe les pointages par (badge, shift_date).
-    Pour un horaire du soir/nuit (end_time <= start_time), le pointage de sortie
-    effectué le jour suivant (J+1) est rattaché au shift démarré la veille (J).
+    Regroupe les pointages en shifts, employé par employé et dans l'ordre chronologique.
+    Le premier pointage fixe l'horaire ; les suivants restent dans ce shift jusqu'à
+    sa limite de sortie. Chaque groupe conserve son horaire dans "shift".
+    La date d'un shift est celle de son début (un shift de nuit appartient au soir).
     """
     sorted_logs = sorted(raw_logs, key=lambda r: r["exact_punch"])
     grouped = {}
+    open_groups = {}
 
     for r in sorted_logs:
         badge = r["badge_or_card_id"]
         ts = r["exact_punch"]
-        p_date = r["punch_date"] if isinstance(r["punch_date"], date) else ts.date()
+        group = open_groups.get(badge)
 
-        assigned_list = list(emp_scheds_lookup.get(badge) or [])
-        if not assigned_list and r.get("schedule_start"):
-            assigned_list = [{
-                "start_time": r["schedule_start"],
-                "end_time": r["schedule_end"],
-                "late_tolerance_minutes": r.get("late_tolerance_minutes"),
-            }]
+        if group is None or ts > shift_departure_limit(group["shift"]):
+            assigned_list = list(emp_scheds_lookup.get(badge) or [])
+            if not assigned_list and r.get("schedule_start"):
+                assigned_list = [{
+                    "start_time": r["schedule_start"],
+                    "end_time": r["schedule_end"],
+                    "late_tolerance_minutes": r.get("late_tolerance_minutes"),
+                }]
 
-        overnight_scheds = [
-            s for s in assigned_list
-            if is_overnight_schedule(
-                _coerce_time(s.get("start_time"), time(8, 0)),
-                _coerce_time(s.get("end_time"), time(17, 0)),
-            )
-        ]
-
-        shift_date = p_date
-        if overnight_scheds:
-            prev_day = p_date - timedelta(days=1)
-            prev_key = (badge, str(prev_day))
-            if prev_key in grouped and len(grouped[prev_key]["timestamps"]) == 1:
-                prev_in = grouped[prev_key]["timestamps"][0][1]
-                if 0 < (ts - prev_in).total_seconds() <= 18 * 3600:
-                    shift_date = prev_day
-            elif len(overnight_scheds) == len(assigned_list):
-                max_end_t = max(
-                    _coerce_time(s.get("end_time"), time(7, 30)) for s in overnight_scheds
-                )
-                cutoff_dt = datetime.combine(p_date, max_end_t) + timedelta(hours=3)
-                if ts <= cutoff_dt and prev_key not in grouped:
-                    shift_date = prev_day
-
-        key = (badge, str(shift_date))
-        if key not in grouped:
-            grouped[key] = {
+            shift = match_shift(assigned_list, ts)
+            key = (badge, str(shift["date"]), shift["start"])
+            group = grouped.setdefault(key, {
                 "badge_or_card_id": badge,
                 "first_name": r.get("first_name", ""),
                 "last_name": r.get("last_name", ""),
                 "department": r.get("department", "-"),
-                "assigned_schedules": assigned_list,
-                "punch_date": shift_date,
+                "punch_date": shift["date"],
+                "shift": shift,
                 "device_id": r.get("device_id"),
                 "timestamps": [],
-            }
-        grouped[key]["timestamps"].append((r.get("id"), ts, r.get("device_id")))
+            })
+            open_groups[badge] = group
+        elif ts - group["timestamps"][0][1] <= DUPLICATE_PUNCH_WINDOW:
+            continue
+
+        group["timestamps"].append((r.get("id"), ts, r.get("device_id")))
 
     if start_date_str and end_date_str:
         s_bound = _parse_iso_date(start_date_str)
@@ -2324,6 +2292,7 @@ async def attendance_reports(request: Request, start_date: str = None, end_date:
     if not end_date:
         end_date = today_str
 
+    extended_start_date = (_parse_iso_date(start_date) - timedelta(days=2)).isoformat()
     extended_end_date = (_parse_iso_date(end_date) + timedelta(days=1)).isoformat()
 
     conn = None
@@ -2357,11 +2326,7 @@ async def attendance_reports(request: Request, start_date: str = None, end_date:
                 WHERE DATE(l.punch_timestamp) BETWEEN %s AND %s
             """
 
-            params = [unknown_label, start_date, extended_end_date]
-
-            if device_id and device_id != "ALL":
-                base_query += " AND l.device_id = %s"
-                params.append(device_id)
+            params = [unknown_label, extended_start_date, extended_end_date]
 
             base_query += " ORDER BY l.punch_timestamp ASC"
 
@@ -2369,6 +2334,8 @@ async def attendance_reports(request: Request, start_date: str = None, end_date:
             raw_logs = cursor.fetchall()
 
             grouped = group_logs_by_shift(raw_logs, emp_scheds_lookup, start_date, end_date)
+            if device_id and device_id != "ALL":
+                grouped = {k: v for k, v in grouped.items() if any(t[2] == device_id for t in v["timestamps"])}
 
             for key, data in sorted(grouped.items(), key=lambda kv: kv[1]["timestamps"][0][1], reverse=True):
                 sorted_ts = sorted(data["timestamps"], key=lambda x: x[1])
@@ -2380,7 +2347,7 @@ async def attendance_reports(request: Request, start_date: str = None, end_date:
                     "badge_or_card_id": data["badge_or_card_id"],
                     "first_name": data["first_name"],
                     "last_name": data["last_name"],
-                    "assigned_schedules": data["assigned_schedules"],
+                    "shift": data["shift"],
                     "punch_date": data["punch_date"],
                     "check_in_id": check_in_item[0],
                     "check_in": check_in_item[1],
@@ -2415,10 +2382,9 @@ async def attendance_reports(request: Request, start_date: str = None, end_date:
 
             del_id = row['check_out_id'] if row['check_out_id'] else row['check_in_id']
 
-            p_date = row['punch_date'] if isinstance(row['punch_date'], date) else date.today()
-            sched_start, sched_end, tolerance, is_overnight, sched_start_dt, sched_end_dt = get_employee_schedule(
-                row.get('assigned_schedules'), p_date, check_in
-            )
+            shift = row["shift"]
+            tolerance, is_overnight = shift["tolerance"], shift["is_overnight"]
+            sched_start_dt, sched_end_dt = shift["start"], shift["end"]
             max_arrival_dt = sched_start_dt + timedelta(minutes=tolerance)
 
             if not check_in or not check_out or check_in == check_out:
@@ -2695,6 +2661,7 @@ async def export_reports_excel(request: Request, start_date: str = None, end_dat
     today_str = date.today().isoformat()
     start_date = start_date or today_str
     end_date = end_date or today_str
+    extended_start_date = (_parse_iso_date(start_date) - timedelta(days=2)).isoformat()
     extended_end_date = (_parse_iso_date(end_date) + timedelta(days=1)).isoformat()
 
     conn = None
@@ -2724,17 +2691,15 @@ async def export_reports_excel(request: Request, start_date: str = None, end_dat
                 LEFT JOIN work_schedules s ON e.schedule_id = s.id
                 WHERE DATE(l.punch_timestamp) BETWEEN %s AND %s
             """
-            params = [unknown_label, start_date, extended_end_date]
-            if device_id and device_id != "ALL":
-                base_query += " AND l.device_id = %s"
-                params.append(device_id)
-
+            params = [unknown_label, extended_start_date, extended_end_date]
             base_query += " ORDER BY l.punch_timestamp ASC"
             cursor.execute(base_query, tuple(params))
             raw_logs = cursor.fetchall()
         conn.close()
 
         grouped = group_logs_by_shift(raw_logs, emp_scheds_lookup, start_date, end_date)
+        if device_id and device_id != "ALL":
+            grouped = {k: v for k, v in grouped.items() if any(t[2] == device_id for t in v["timestamps"])}
 
         export_data = []
         for key, info in sorted(grouped.items(), key=lambda kv: kv[1]["timestamps"][0][1], reverse=True):
@@ -2751,9 +2716,9 @@ async def export_reports_excel(request: Request, start_date: str = None, end_dat
             dev_display = mappings.get(last_dev, last_dev)
 
             p_date = info['punch_date'] if isinstance(info['punch_date'], date) else date.today()
-            sched_start, sched_end, tolerance, is_overnight, sched_start_dt, sched_end_dt = get_employee_schedule(
-                info['assigned_schedules'], p_date, cin
-            )
+            shift = info["shift"]
+            tolerance, is_overnight = shift["tolerance"], shift["is_overnight"]
+            sched_start_dt, sched_end_dt = shift["start"], shift["end"]
 
             if not cin or not cout or cin == cout:
                 work_duration = "-"
@@ -2829,6 +2794,7 @@ async def attendance_summary(request: Request, start_date: str = None, end_date:
     if not end_date:
         end_date = today_str
 
+    extended_start_date = (_parse_iso_date(start_date) - timedelta(days=2)).isoformat()
     extended_end_date = (_parse_iso_date(end_date) + timedelta(days=1)).isoformat()
 
     conn = None
@@ -2857,7 +2823,7 @@ async def attendance_summary(request: Request, start_date: str = None, end_date:
                 WHERE DATE(l.punch_timestamp) BETWEEN %s AND %s
                 ORDER BY l.punch_timestamp ASC
             """
-            cursor.execute(query, (unknown_label, start_date, extended_end_date))
+            cursor.execute(query, (unknown_label, extended_start_date, extended_end_date))
             raw_logs = cursor.fetchall()
 
             grouped_shifts = group_logs_by_shift(raw_logs, emp_scheds_lookup, start_date, end_date)
@@ -2884,10 +2850,9 @@ async def attendance_summary(request: Request, start_date: str = None, end_date:
                 sorted_ts = sorted(info["timestamps"], key=lambda x: x[1])
                 cin = sorted_ts[0][1]
                 cout = sorted_ts[-1][1] if len(sorted_ts) > 1 else None
-                p_date = info['punch_date'] if isinstance(info['punch_date'], date) else date.today()
-                _, _, tolerance, is_overnight, sched_start_dt, sched_end_dt = get_employee_schedule(
-                    info['assigned_schedules'], p_date, cin
-                )
+                shift = info["shift"]
+                tolerance, is_overnight = shift["tolerance"], shift["is_overnight"]
+                sched_start_dt, sched_end_dt = shift["start"], shift["end"]
 
                 if not cin or not cout or cin == cout:
                     emp_stats[badge]["absent_days"] += 1
@@ -3163,6 +3128,7 @@ async def export_summary_excel(request: Request, start_date: str = None, end_dat
     today_str = date.today().isoformat()
     start_date = start_date or today_str
     end_date = end_date or today_str
+    extended_start_date = (_parse_iso_date(start_date) - timedelta(days=2)).isoformat()
     extended_end_date = (_parse_iso_date(end_date) + timedelta(days=1)).isoformat()
 
     conn = None
@@ -3191,7 +3157,7 @@ async def export_summary_excel(request: Request, start_date: str = None, end_dat
                 WHERE DATE(l.punch_timestamp) BETWEEN %s AND %s
                 ORDER BY l.punch_timestamp ASC
             """
-            cursor.execute(query, (unknown_label, start_date, extended_end_date))
+            cursor.execute(query, (unknown_label, extended_start_date, extended_end_date))
             raw_logs = cursor.fetchall()
         conn.close()
 
@@ -3219,10 +3185,9 @@ async def export_summary_excel(request: Request, start_date: str = None, end_dat
             sorted_ts = sorted(info["timestamps"], key=lambda x: x[1])
             cin = sorted_ts[0][1]
             cout = sorted_ts[-1][1] if len(sorted_ts) > 1 else None
-            p_date = info['punch_date'] if isinstance(info['punch_date'], date) else date.today()
-            _, _, tolerance, is_overnight, sched_start_dt, sched_end_dt = get_employee_schedule(
-                info['assigned_schedules'], p_date, cin
-            )
+            shift = info["shift"]
+            tolerance, is_overnight = shift["tolerance"], shift["is_overnight"]
+            sched_start_dt, sched_end_dt = shift["start"], shift["end"]
 
             if not cin or not cout or cin == cout:
                 emp_stats[badge]["absent_days"] += 1
