@@ -6,7 +6,11 @@ import io
 import html as html_lib
 from urllib.parse import quote
 import pandas as pd
+import calendar
 from zoneinfo import ZoneInfo
+import openpyxl
+from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
+from openpyxl.utils import get_column_letter
 
 # Ajoute dynamique du dossier parent dans le chemin Python
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
@@ -330,6 +334,15 @@ TRANSLATIONS = {
         "excel_col_present": "Jours Présents",
         "excel_col_absent": "Jours Absents",
         "excel_col_late": "Jours en Retard",
+        "nav_matrix": "Grille Mensuelle",
+        "mat_page_title": "Grille Mensuelle de Pointage - Hikvision",
+        "mat_header": "Grille Mensuelle de Pointage",
+        "mat_sheet_title": "Fiche de Pointage / Présence",
+        "mat_period": "Période :",
+        "mat_edit_date": "Date d'édition :",
+        "mat_badge": "Matricule :",
+        "mat_name": "Nom :",
+        "mat_dept": "Département :",
     },
     "en": {
         "login_title": "HR Login - Hikvision",
@@ -487,6 +500,15 @@ TRANSLATIONS = {
         "excel_col_present": "Present Days",
         "excel_col_absent": "Absent Days",
         "excel_col_late": "Late Days",
+        "nav_matrix": "Monthly Grid",
+        "mat_page_title": "Monthly Attendance Grid - Hikvision",
+        "mat_header": "Monthly Attendance Grid",
+        "mat_sheet_title": "Attendance Record Sheet",
+        "mat_period": "Period:",
+        "mat_edit_date": "Issue Date:",
+        "mat_badge": "Employee ID:",
+        "mat_name": "Name:",
+        "mat_dept": "Department:",
     },
 }
 
@@ -990,6 +1012,93 @@ def group_logs_by_shift(raw_logs, emp_scheds_lookup, start_date_str: str = None,
         }
 
     return grouped
+
+
+def build_monthly_matrix_data(cursor, start_date_str: str, end_date_str: str, unknown_label: str = "Inconnu"):
+    """
+    Construit la grille matricielle (employés x jours de la période) :
+    - Liste ordonnée des dates de start_date à end_date (jusqu'à 31 jours)
+    - Pour chaque employé actif (même sans pointage), ses pointages par jour :
+      {"in": "08:55", "out": "17:20"} ou {"in": "08:55", "out": ""} si un seul badgeage.
+    """
+    s_date = _parse_iso_date(start_date_str)
+    e_date = _parse_iso_date(end_date_str)
+    if e_date < s_date:
+        e_date = s_date
+
+    days_list = []
+    cur = s_date
+    while cur <= e_date and len(days_list) < 31:
+        days_list.append(cur)
+        cur += timedelta(days=1)
+
+    emp_scheds_lookup = load_employee_schedules_map(cursor)
+
+    cursor.execute("""
+        SELECT badge_or_card_id, first_name, last_name, department
+        FROM employees
+        WHERE COALESCE(is_active, TRUE) = TRUE
+        ORDER BY badge_or_card_id ASC
+    """)
+    employees_rows = cursor.fetchall()
+
+    extended_start = (s_date - timedelta(days=2)).isoformat()
+    extended_end = (e_date + timedelta(days=1)).isoformat()
+
+    cursor.execute("""
+        SELECT
+            l.id,
+            l.badge_or_card_id,
+            COALESCE(e.first_name, %s) as first_name,
+            COALESCE(e.last_name, '') as last_name,
+            COALESCE(e.department, '-') as department,
+            s.start_time as schedule_start,
+            s.end_time as schedule_end,
+            s.late_tolerance_minutes,
+            DATE(l.punch_timestamp) as punch_date,
+            l.punch_timestamp as exact_punch,
+            l.device_id
+        FROM attendance_raw_logs l
+        LEFT JOIN employees e ON l.badge_or_card_id = e.badge_or_card_id
+        LEFT JOIN work_schedules s ON e.schedule_id = s.id
+        WHERE DATE(l.punch_timestamp) BETWEEN %s AND %s
+        ORDER BY l.punch_timestamp ASC
+    """, (unknown_label, extended_start, extended_end))
+    raw_logs = cursor.fetchall()
+
+    grouped_shifts = group_logs_by_shift(raw_logs, emp_scheds_lookup, s_date.isoformat(), e_date.isoformat())
+
+    matrix = {}
+    for emp in employees_rows:
+        b = emp["badge_or_card_id"]
+        matrix[b] = {
+            "badge": b,
+            "name": f"{emp.get('first_name') or ''} {emp.get('last_name') or ''}".strip(),
+            "department": emp.get("department") or "-",
+            "days": {}
+        }
+
+    for _, info in grouped_shifts.items():
+        b = info["badge_or_card_id"]
+        if b not in matrix:
+            matrix[b] = {
+                "badge": b,
+                "name": f"{info.get('first_name') or ''} {info.get('last_name') or ''}".strip(),
+                "department": info.get("department") or "-",
+                "days": {}
+            }
+
+        sorted_ts = sorted(info["timestamps"], key=lambda x: x[1])
+        cin = sorted_ts[0][1]
+        cout = sorted_ts[-1][1] if len(sorted_ts) > 1 else None
+
+        p_date = info["punch_date"]
+        matrix[b]["days"][p_date] = {
+            "in": cin.strftime("%H:%M") if cin else "",
+            "out": cout.strftime("%H:%M") if cout else "",
+        }
+
+    return days_list, list(matrix.values()), s_date, e_date
 
 
 def compute_service_and_overtime(
@@ -1617,6 +1726,7 @@ async def dashboard(request: Request, error: str = None, success: str = None, dr
                 <div class="d-flex align-items-center gap-2 flex-wrap">
                     <a href="/" class="btn btn-outline-light btn-sm px-3 active"><i class="fa-solid fa-house me-1"></i> {tr("nav_dashboard", current_lang)}</a>
                     <a href="/reports" class="btn btn-outline-light btn-sm px-3"><i class="fa-solid fa-calendar-days me-1"></i> {tr("nav_reports", current_lang)}</a>
+                    <a href="/reports/matrix" class="btn btn-outline-light btn-sm px-3"><i class="fa-solid fa-table-cells me-1"></i> {tr("nav_matrix", current_lang)}</a>
                     <a href="/summary" class="btn btn-light btn-sm px-3 fw-semibold"><i class="fa-solid fa-chart-pie me-1"></i> {tr("nav_summary", current_lang)}</a>
                     {lang_switcher_html(current_lang)}
                     <a href="/logout" class="btn btn-danger btn-sm px-3 ms-1"><i class="fa-solid fa-right-from-bracket me-1"></i> {tr("nav_logout", current_lang)}</a>
@@ -2591,6 +2701,7 @@ async def attendance_reports(request: Request, start_date: str = None, end_date:
                 <div class="d-flex align-items-center gap-2 flex-wrap">
                     <a href="/" class="btn btn-outline-light btn-sm px-3"><i class="fa-solid fa-house me-1"></i> {tr("nav_dashboard", current_lang)}</a>
                     <a href="/reports" class="btn btn-light btn-sm px-3 fw-semibold"><i class="fa-solid fa-calendar-days me-1"></i> {tr("nav_reports", current_lang)}</a>
+                    <a href="/reports/matrix" class="btn btn-outline-light btn-sm px-3"><i class="fa-solid fa-table-cells me-1"></i> {tr("nav_matrix", current_lang)}</a>
                     <a href="/summary" class="btn btn-outline-light btn-sm px-3"><i class="fa-solid fa-chart-pie me-1"></i> {tr("nav_summary", current_lang)}</a>
                     {lang_switcher_html(current_lang)}
                     <a href="/logout" class="btn btn-danger btn-sm px-3 ms-1"><i class="fa-solid fa-right-from-bracket me-1"></i> {tr("nav_logout", current_lang)}</a>
@@ -2788,6 +2899,295 @@ async def export_reports_excel(request: Request, start_date: str = None, end_dat
                 pass
         print(f"Erreur export Excel : {e}")
         return RedirectResponse(url="/reports", status_code=303)
+
+
+@app.get("/reports/matrix", response_class=HTMLResponse)
+async def attendance_matrix_report(
+    request: Request,
+    start_date: str = None,
+    end_date: str = None,
+    drh_session: str = Cookie(None),
+    lang: str = Cookie(None)
+):
+    role = get_session_role(drh_session)
+    if not role:
+        return RedirectResponse(url="/login", status_code=303)
+    if role == "supervisor":
+        return RedirectResponse(url="/supervisor", status_code=303)
+    if role == "viewer":
+        return RedirectResponse(url="/viewer-export", status_code=303)
+
+    current_lang = get_lang(request, lang)
+    today = date.today()
+    if not start_date:
+        start_date = today.replace(day=1).isoformat()
+    if not end_date:
+        last_day = calendar.monthrange(today.year, today.month)[1]
+        end_date = today.replace(day=last_day).isoformat()
+
+    days_list, emp_matrix, s_date, e_date = [], [], _parse_iso_date(start_date), _parse_iso_date(end_date)
+    conn = None
+    try:
+        conn = get_db_connection()
+        with conn.cursor() as cursor:
+            days_list, emp_matrix, s_date, e_date = build_monthly_matrix_data(
+                cursor, start_date, end_date, tr("unknown", current_lang)
+            )
+        conn.close()
+    except Exception as e:
+        if conn:
+            try:
+                conn.rollback()
+                conn.close()
+            except Exception:
+                pass
+        print(f"Erreur matrice mensuelle : {e}")
+
+    num_cols = max(1, len(days_list))
+    day_headers_html = "".join(f'<th class="day-col">{d.day}</th>' for d in days_list)
+
+    c1 = max(1, num_cols // 3)
+    c2 = max(1, num_cols // 3)
+    c3 = max(1, num_cols - c1 - c2)
+
+    blocks_html = ""
+    for emp in emp_matrix:
+        cells_html = ""
+        for d in days_list:
+            rec = emp["days"].get(d)
+            if rec:
+                in_t = esc(rec["in"])
+                out_t = esc(rec["out"]) if rec["out"] else "&nbsp;"
+                cells_html += f'<td class="punch-cell"><div>{in_t}</div><div>{out_t}</div></td>'
+            else:
+                cells_html += '<td class="punch-cell empty-cell">&nbsp;<br>&nbsp;</td>'
+
+        blocks_html += f"""
+            <tr class="emp-meta-row">
+                <td colspan="{c1}" class="text-start ps-2"><strong>{tr("mat_badge", current_lang)}</strong> {esc(emp['badge'])}</td>
+                <td colspan="{c2}" class="text-start ps-2"><strong>{tr("mat_name", current_lang)}</strong> {esc(emp['name'])}</td>
+                <td colspan="{c3}" class="text-start ps-2"><strong>{tr("mat_dept", current_lang)}</strong> {esc(emp['department'])}</td>
+            </tr>
+            <tr class="emp-times-row">
+                {cells_html}
+            </tr>
+        """
+
+    if not emp_matrix:
+        blocks_html = f'<tr><td colspan="{num_cols}" class="text-center py-4 text-muted">{tr("rep_none", current_lang)}</td></tr>'
+
+    export_url = f"/reports/matrix/export/excel?start_date={quote(s_date.isoformat())}&end_date={quote(e_date.isoformat())}"
+
+    html_content = f"""
+    <!DOCTYPE html>
+    <html lang="{current_lang}">
+    <head>
+        <meta charset="UTF-8">
+        <meta name="viewport" content="width=device-width, initial-scale=1.0">
+        <title>{tr("mat_page_title", current_lang)}</title>
+        <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/css/bootstrap.min.css" rel="stylesheet">
+        <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
+        <style>
+            body {{ background-color: #f4f5f7; font-family: 'Segoe UI', Tahoma, sans-serif; }}
+            .navbar {{ background: linear-gradient(135deg, #232527 0%, #3A3D40 100%) !important; border-bottom: 3px solid #D71920; }}
+            .matrix-sheet {{ background: #fff; padding: 18px; border-radius: 10px; box-shadow: 0 4px 10px rgba(0,0,0,.05); }}
+            .matrix-table {{ width: 100%; border-collapse: collapse; table-layout: fixed; font-size: 11px; }}
+            .matrix-table th, .matrix-table td {{ border: 1px solid #333; padding: 3px 2px; text-align: center; vertical-align: middle; }}
+            .matrix-table th.day-col {{ background: #f1f5f9; font-weight: 700; font-size: 11px; }}
+            .emp-meta-row td {{ background: #eef2f6; font-size: 11px; padding: 4px 6px; border-top: 2px solid #111; }}
+            .punch-cell {{ line-height: 1.25; font-family: Consolas, monospace; font-size: 10.5px; height: 34px; }}
+            @media print {{
+                @page {{ size: A4 landscape; margin: 6mm; }}
+                .no-print {{ display: none !important; }}
+                body {{ background: #fff !important; }}
+                .matrix-sheet {{ box-shadow: none !important; padding: 0 !important; }}
+                .matrix-table {{ font-size: 9px; }}
+                .punch-cell {{ font-size: 8.5px; height: 28px; padding: 1px; }}
+            }}
+        </style>
+    </head>
+    <body>
+        <nav class="navbar navbar-dark shadow-sm py-3 no-print">
+            <div class="container-fluid px-4">
+                <span class="navbar-brand mb-0 h5 fw-bold"><i class="fa-solid fa-table-cells me-2"></i> {tr("mat_header", current_lang)}</span>
+                <div class="d-flex align-items-center gap-2 flex-wrap">
+                    <a href="/" class="btn btn-outline-light btn-sm px-3"><i class="fa-solid fa-house me-1"></i> {tr("nav_dashboard", current_lang)}</a>
+                    <a href="/reports" class="btn btn-outline-light btn-sm px-3"><i class="fa-solid fa-calendar-days me-1"></i> {tr("nav_reports", current_lang)}</a>
+                    <a href="/reports/matrix" class="btn btn-light btn-sm px-3 fw-semibold"><i class="fa-solid fa-table-cells me-1"></i> {tr("nav_matrix", current_lang)}</a>
+                    <a href="/summary" class="btn btn-outline-light btn-sm px-3"><i class="fa-solid fa-chart-pie me-1"></i> {tr("nav_summary", current_lang)}</a>
+                    {lang_switcher_html(current_lang)}
+                    <a href="/logout" class="btn btn-danger btn-sm px-3 ms-1"><i class="fa-solid fa-right-from-bracket me-1"></i> {tr("nav_logout", current_lang)}</a>
+                </div>
+            </div>
+        </nav>
+
+        <div class="container-fluid px-4 my-4">
+            <div class="card shadow-sm mb-3 no-print">
+                <div class="card-body p-3">
+                    <form method="GET" action="/reports/matrix" class="row g-2 align-items-end">
+                        <div class="col-md-3">
+                            <label class="form-label small fw-bold">{tr("start_date", current_lang)}</label>
+                            <input type="date" class="form-control form-control-sm" name="start_date" value="{esc(s_date.isoformat())}" required>
+                        </div>
+                        <div class="col-md-3">
+                            <label class="form-label small fw-bold">{tr("end_date", current_lang)}</label>
+                            <input type="date" class="form-control form-control-sm" name="end_date" value="{esc(e_date.isoformat())}" required>
+                        </div>
+                        <div class="col-md-2">
+                            <button type="submit" class="btn btn-primary btn-sm w-100"><i class="fa-solid fa-magnifying-glass me-1"></i> {tr("filter_btn", current_lang)}</button>
+                        </div>
+                        <div class="col-md-4 text-end">
+                            <a href="{export_url}" class="btn btn-success btn-sm fw-semibold"><i class="fa-solid fa-file-excel me-1"></i> {tr("export_excel", current_lang)}</a>
+                            <button type="button" onclick="window.print();" class="btn btn-outline-dark btn-sm fw-semibold"><i class="fa-solid fa-print me-1"></i> {tr("print_pdf", current_lang)}</button>
+                        </div>
+                    </form>
+                </div>
+            </div>
+
+            <div class="matrix-sheet">
+                <h5 class="text-center fw-bold mb-2">{tr("mat_sheet_title", current_lang)}</h5>
+                <div class="d-flex justify-content-between small mb-2 px-1">
+                    <div><strong>{tr("mat_period", current_lang)}</strong> {esc(s_date.isoformat())} ~ {esc(e_date.isoformat())}</div>
+                    <div><strong>{tr("mat_edit_date", current_lang)}</strong> {esc(today.isoformat())}</div>
+                </div>
+                <div class="table-responsive">
+                    <table class="matrix-table">
+                        <thead>
+                            <tr>{day_headers_html}</tr>
+                        </thead>
+                        <tbody>
+                            {blocks_html}
+                        </tbody>
+                    </table>
+                </div>
+            </div>
+        </div>
+    </body>
+    </html>
+    """
+    return HTMLResponse(content=html_content)
+
+
+@app.get("/reports/matrix/export/excel")
+async def export_matrix_excel(
+    request: Request,
+    start_date: str = None,
+    end_date: str = None,
+    drh_session: str = Cookie(None),
+    lang: str = Cookie(None)
+):
+    role = get_session_role(drh_session)
+    if not role:
+        return RedirectResponse(url="/login", status_code=303)
+
+    current_lang = get_lang(request, lang)
+    today = date.today()
+    if not start_date:
+        start_date = today.replace(day=1).isoformat()
+    if not end_date:
+        last_day = calendar.monthrange(today.year, today.month)[1]
+        end_date = today.replace(day=last_day).isoformat()
+
+    conn = None
+    try:
+        conn = get_db_connection()
+        with conn.cursor() as cursor:
+            days_list, emp_matrix, s_date, e_date = build_monthly_matrix_data(
+                cursor, start_date, end_date, tr("unknown", current_lang)
+            )
+        conn.close()
+
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.title = "Grille_Mensuelle"
+
+        num_cols = max(3, len(days_list))
+        thin = Side(border_style="thin", color="333333")
+        thick = Side(border_style="medium", color="000000")
+        grid_border = Border(left=thin, right=thin, top=thin, bottom=thin)
+        header_fill = PatternFill("solid", fgColor="EEF2F6")
+        day_fill = PatternFill("solid", fgColor="D9E1F2")
+
+        ws.merge_cells(start_row=1, start_column=1, end_row=1, end_column=num_cols)
+        ws.cell(1, 1, tr("mat_sheet_title", current_lang)).font = Font(bold=True, size=14)
+        ws.cell(1, 1).alignment = Alignment(horizontal="center", vertical="center")
+        ws.row_dimensions[1].height = 24
+
+        mid_col = num_cols // 2
+        ws.merge_cells(start_row=2, start_column=1, end_row=2, end_column=mid_col)
+        ws.cell(2, 1, f"{tr('mat_period', current_lang)} {s_date.isoformat()} ~ {e_date.isoformat()}").font = Font(bold=True, size=10)
+        ws.merge_cells(start_row=2, start_column=mid_col + 1, end_row=2, end_column=num_cols)
+        c_edit = ws.cell(2, mid_col + 1, f"{tr('mat_edit_date', current_lang)} {today.isoformat()}")
+        c_edit.font = Font(bold=True, size=10)
+        c_edit.alignment = Alignment(horizontal="right")
+
+        ws.row_dimensions[3].height = 20
+        for idx, d in enumerate(days_list, start=1):
+            cell = ws.cell(3, idx, d.day)
+            cell.font = Font(bold=True, size=9)
+            cell.fill = day_fill
+            cell.alignment = Alignment(horizontal="center", vertical="center")
+            cell.border = grid_border
+            ws.column_dimensions[get_column_letter(idx)].width = 6.2
+
+        c1 = max(1, num_cols // 3)
+        c2 = max(1, num_cols // 3)
+
+        cur_row = 4
+        for emp in emp_matrix:
+            ws.row_dimensions[cur_row].height = 18
+            ws.merge_cells(start_row=cur_row, start_column=1, end_row=cur_row, end_column=c1)
+            ws.merge_cells(start_row=cur_row, start_column=c1 + 1, end_row=cur_row, end_column=c1 + c2)
+            ws.merge_cells(start_row=cur_row, start_column=c1 + c2 + 1, end_row=cur_row, end_column=num_cols)
+
+            ws.cell(cur_row, 1, f"{tr('mat_badge', current_lang)} {emp['badge']}")
+            ws.cell(cur_row, c1 + 1, f"{tr('mat_name', current_lang)} {emp['name']}")
+            ws.cell(cur_row, c1 + c2 + 1, f"{tr('mat_dept', current_lang)} {emp['department']}")
+
+            for col_i in range(1, num_cols + 1):
+                cell = ws.cell(cur_row, col_i)
+                cell.font = Font(bold=True, size=9)
+                cell.fill = header_fill
+                cell.alignment = Alignment(horizontal="left", vertical="center")
+                cell.border = Border(left=thin, right=thin, top=thick, bottom=thin)
+
+            cur_row += 1
+            ws.row_dimensions[cur_row].height = 28
+            for idx, d in enumerate(days_list, start=1):
+                rec = emp["days"].get(d)
+                val = f"{rec['in']}\n{rec['out']}".strip() if rec else ""
+                cell = ws.cell(cur_row, idx, val)
+                cell.font = Font(size=8.5)
+                cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+                cell.border = grid_border
+
+            cur_row += 1
+
+        ws.page_setup.orientation = ws.ORIENTATION_LANDSCAPE
+        ws.page_setup.paperSize = ws.PAPERSIZE_A4
+        ws.sheet_properties.pageSetUpPr.fitToPage = True
+        ws.page_setup.fitToWidth = 1
+        ws.page_setup.fitToHeight = 0
+
+        output = io.BytesIO()
+        wb.save(output)
+        output.seek(0)
+
+        filename = f"Grille_Presence_{s_date.isoformat()}_au_{e_date.isoformat()}.xlsx"
+        return StreamingResponse(
+            output,
+            media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            headers={"Content-Disposition": f"attachment; filename={filename}"}
+        )
+    except Exception as e:
+        if conn:
+            try:
+                conn.rollback()
+                conn.close()
+            except Exception:
+                pass
+        print(f"Erreur export matrice Excel : {e}")
+        return RedirectResponse(url="/reports/matrix", status_code=303)
 
 
 @app.get("/summary", response_class=HTMLResponse)
@@ -3055,6 +3455,7 @@ async def attendance_summary(request: Request, start_date: str = None, end_date:
                 <div class="d-flex align-items-center gap-2 flex-wrap">
                     <a href="/" class="btn btn-outline-light btn-sm px-3"><i class="fa-solid fa-house me-1"></i> {tr("nav_dashboard", current_lang)}</a>
                     <a href="/reports" class="btn btn-outline-light btn-sm px-3"><i class="fa-solid fa-calendar-days me-1"></i> {tr("nav_reports", current_lang)}</a>
+                    <a href="/reports/matrix" class="btn btn-outline-light btn-sm px-3"><i class="fa-solid fa-table-cells me-1"></i> {tr("nav_matrix", current_lang)}</a>
                     <a href="/summary" class="btn btn-light btn-sm px-3 fw-semibold"><i class="fa-solid fa-chart-pie me-1"></i> {tr("nav_summary", current_lang)}</a>
                     {lang_switcher_html(current_lang)}
                     <a href="/logout" class="btn btn-danger btn-sm px-3 ms-1"><i class="fa-solid fa-right-from-bracket me-1"></i> {tr("nav_logout", current_lang)}</a>
