@@ -3,6 +3,7 @@ import os
 import json
 import re
 import io
+import time
 import html as html_lib
 from urllib.parse import quote
 import pandas as pd
@@ -17,8 +18,32 @@ sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 
 from fastapi import FastAPI, Request, Response, Form, Cookie, UploadFile, File
 from fastapi.responses import HTMLResponse, RedirectResponse, FileResponse, StreamingResponse
-from datetime import datetime, date, time, timedelta
+from datetime import datetime, date, time as dt_time, timedelta
 from database.db_config import get_db_connection
+
+DB_CONNECT_RETRIES = 5
+DB_CONNECT_RETRY_DELAY = 2.5
+
+
+def get_db_connection_resilient(max_retries: int = DB_CONNECT_RETRIES, delay: float = DB_CONNECT_RETRY_DELAY):
+    last_err = None
+    for attempt in range(1, max_retries + 1):
+        conn = None
+        try:
+            conn = get_db_connection()
+            return conn
+        except Exception as exc:
+            last_err = exc
+            if conn:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+            print(f"[db] Tentative de connexion {attempt}/{max_retries} échouée : {exc}")
+            if attempt < max_retries:
+                time.sleep(delay)
+    raise last_err
+
 
 app = FastAPI(title="Hikvision Attendance System")
 
@@ -592,7 +617,6 @@ async def set_language(lang_code: str, request: Request):
     return response
 
 
-# Route directe pour servir le logo ABS
 @app.get("/static/logo.png")
 async def get_logo():
     base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -602,7 +626,6 @@ async def get_logo():
     return Response(status_code=404)
 
 
-# Comptes configurables par variables d'environnement.
 DRH_USERNAME = os.getenv("ATTENDANCE_DRH_USERNAME", "drh")
 DRH_PASSWORD = os.getenv("ATTENDANCE_DRH_PASSWORD", "password123")
 SUPERVISOR_USERNAME = os.getenv("ATTENDANCE_SUPERVISOR_USERNAME", "superviseur")
@@ -615,7 +638,6 @@ SALARY_CURRENCY = os.getenv("ATTENDANCE_SALARY_CURRENCY", "CDF")
 ALLOWED_CURRENCIES = ("CDF", "USD", "EUR")
 LOCAL_TZ = ZoneInfo("Africa/Kinshasa")
 
-# Jours fériés fixes (mois, jour) - RDC
 FIXED_ANNUAL_HOLIDAYS = {
     (1, 1): "Nouvel An",
     (1, 4): "Martyrs de l'Indépendance",
@@ -670,11 +692,10 @@ def _table_exists(cursor, table_name: str) -> bool:
     return bool(res and res.get("exists_flag"))
 
 
-# Fonction utilitaire pour initialiser les tables et horaires par défaut
 def init_database_tables():
     conn = None
     try:
-        conn = get_db_connection()
+        conn = get_db_connection_resilient()
         conn.autocommit = False
         with conn.cursor() as cursor:
             cursor.execute("""
@@ -714,7 +735,6 @@ def init_database_tables():
                 )
             """)
 
-            # Nettoyage éventuel des doublons exacts avant création de l'index unique (mode hors-ligne / rejeu)
             cursor.execute("""
                 DELETE FROM attendance_raw_logs a
                 USING attendance_raw_logs b
@@ -781,7 +801,6 @@ def init_database_tables():
                 ON CONFLICT DO NOTHING
             """)
 
-            # Table des jours fériés configurables (en plus des jours fériés fixes annuels)
             cursor.execute("""
                 CREATE TABLE IF NOT EXISTS public_holidays (
                     holiday_date DATE PRIMARY KEY,
@@ -805,11 +824,8 @@ def init_database_tables():
                 pass
 
 
-# ---------------------------------------------------------------------------
-# LOGIQUE HORAIRE PAR EMPLOYÉ (MATIN/JOUR vs SOIR/NUIT), HEURES SUP. & SALAIRE
-# ---------------------------------------------------------------------------
-def _coerce_time(val, default_t: time) -> time:
-    if isinstance(val, time):
+def _coerce_time(val, default_t: dt_time) -> dt_time:
+    if isinstance(val, dt_time):
         return val
     if isinstance(val, datetime):
         return val.time()
@@ -819,7 +835,7 @@ def _coerce_time(val, default_t: time) -> time:
             h = int(parts[0])
             m = int(parts[1]) if len(parts) > 1 else 0
             s = int(float(parts[2])) if len(parts) > 2 else 0
-            return time(h, m, s)
+            return dt_time(h, m, s)
         except Exception:
             return default_t
     return default_t
@@ -855,21 +871,18 @@ def _parse_iso_date(val: str) -> date:
         return date.today()
 
 
-def is_overnight_schedule(start_t: time, end_t: time) -> bool:
-    """Retourne True si l'horaire chevauche minuit (ex: Soir/Nuit 17:30 -> 07:30)."""
+def is_overnight_schedule(start_t: dt_time, end_t: dt_time) -> bool:
     return end_t <= start_t
 
 
-# Règles d'affectation des pointages aux horaires (ajustables)
-EARLY_ARRIVAL_WINDOW = timedelta(hours=4)        # arrivée acceptée jusqu'à 4h avant le début
-MAX_LATE_DEPARTURE = timedelta(hours=8)          # sortie acceptée jusqu'à 8h après la fin
-DUPLICATE_PUNCH_WINDOW = timedelta(minutes=5)    # double badgeage ignoré
+EARLY_ARRIVAL_WINDOW = timedelta(hours=4)
+MAX_LATE_DEPARTURE = timedelta(hours=8)
+DUPLICATE_PUNCH_WINDOW = timedelta(minutes=5)
 
 
 def build_shift(sched: dict, shift_date: date) -> dict:
-    """Construit l'occurrence d'un horaire pour une date de début donnée."""
-    st = _coerce_time(sched.get("start_time"), time(8, 0))
-    et = _coerce_time(sched.get("end_time"), time(17, 0))
+    st = _coerce_time(sched.get("start_time"), dt_time(8, 0))
+    et = _coerce_time(sched.get("end_time"), dt_time(17, 0))
     tol = _coerce_int(sched.get("late_tolerance_minutes"), 30)
     overnight = is_overnight_schedule(st, et)
     end_date = shift_date + timedelta(days=1) if overnight else shift_date
@@ -883,12 +896,7 @@ def build_shift(sched: dict, shift_date: date) -> dict:
 
 
 def match_shift(schedules_list, ts: datetime) -> dict:
-    """
-    Choisit l'horaire (et sa date de début) auquel appartient un premier pointage.
-    1) Parmi les horaires dont la plage [début - 4h, fin[ contient le pointage : le début le plus proche.
-    2) Sinon : l'horaire dont la plage officielle est la plus proche.
-    """
-    scheds = schedules_list or [{"start_time": time(8, 0), "end_time": time(17, 0)}]
+    scheds = schedules_list or [{"start_time": dt_time(8, 0), "end_time": dt_time(17, 0)}]
     shifts = [
         build_shift(s, ts.date() + timedelta(days=offset))
         for s in scheds
@@ -901,23 +909,11 @@ def match_shift(schedules_list, ts: datetime) -> dict:
 
 
 def shift_departure_limit(shift: dict) -> datetime:
-    """Dernier instant où un pointage peut encore appartenir à ce shift."""
     next_arrival = shift["start"] + timedelta(days=1) - EARLY_ARRIVAL_WINDOW
     return min(shift["end"] + MAX_LATE_DEPARTURE, next_arrival)
 
 
-def evaluate_shift_compliance(
-    check_in: datetime,
-    check_out: datetime,
-    shift: dict
-) -> dict:
-    """
-    Évalue de manière centralisée la conformité d'un shift :
-    - is_complete : True si arrivée et sortie distinctes sont présentes
-    - is_arrival_valid : True si arrivée <= début + tolérance
-    - is_departure_valid : True si sortie >= fin prévue du shift
-    - is_compliant : True si complet, à l'heure à l'arrivée et au départ
-    """
+def evaluate_shift_compliance(check_in: datetime, check_out: datetime, shift: dict) -> dict:
     sched_start_dt = shift["start"]
     sched_end_dt = shift["end"]
     tolerance = shift.get("tolerance", 30)
@@ -954,7 +950,6 @@ def evaluate_shift_compliance(
 
 
 def load_employee_schedules_map(cursor) -> dict:
-    """Charge tous les horaires assignés à chaque employé par matricule."""
     sched_map = {}
     cursor.execute("""
         SELECT es.badge_or_card_id, ws.id, ws.name, ws.start_time, ws.end_time, ws.late_tolerance_minutes
@@ -980,7 +975,6 @@ def load_employee_schedules_map(cursor) -> dict:
 
 
 def load_employee_pay_map(cursor) -> dict:
-    """Charge les paramètres de rémunération (taux horaire, multiplicateur heures sup. et devise) par matricule."""
     pay_map = {}
     cursor.execute("""
         SELECT badge_or_card_id, hourly_rate, overtime_multiplier, salary_currency
@@ -996,11 +990,6 @@ def load_employee_pay_map(cursor) -> dict:
 
 
 def load_holidays_map(cursor, start_date: date, end_date: date) -> dict[date, str]:
-    """
-    Charge les jours fériés sur l'intervalle [start_date, end_date] :
-    - Combine les jours fériés annuels fixes (FIXED_ANNUAL_HOLIDAYS)
-    - Et les jours fériés enregistrés dans la table public_holidays
-    """
     holidays: dict[date, str] = {}
     cur = start_date
     while cur <= end_date:
@@ -1030,12 +1019,6 @@ def load_holidays_map(cursor, start_date: date, end_date: date) -> dict[date, st
 
 
 def group_logs_by_shift(raw_logs, emp_scheds_lookup, start_date_str: str = None, end_date_str: str = None):
-    """
-    Regroupe les pointages en shifts, employé par employé et dans l'ordre chronologique.
-    - Ignore les doublons consécutifs dans la fenêtre DUPLICATE_PUNCH_WINDOW (comparé au dernier pointage retenu).
-    - Le premier pointage fixe l'horaire ; les suivants restent dans ce shift jusqu'à sa limite de sortie.
-    - La date d'un shift est celle de son début (un shift de nuit appartient au soir).
-    """
     sorted_logs = sorted(raw_logs, key=lambda r: r["exact_punch"])
     grouped = {}
     open_groups = {}
@@ -1097,13 +1080,6 @@ def build_monthly_matrix_data(
     department_filter: str = None,
     search_filter: str = None,
 ):
-    """
-    Construit la grille matricielle (employés x jours de la période) :
-    - Liste ordonnée des dates de start_date à end_date (jusqu'à 31 jours)
-    - Liste des départements distincts pour le filtre
-    - Dictionnaire des jours fériés sur la période
-    - Pour chaque employé filtré, ses pointages et son statut de ponctualité par jour
-    """
     s_date = _parse_iso_date(start_date_str)
     e_date = _parse_iso_date(end_date_str)
     if e_date < s_date:
@@ -1238,11 +1214,6 @@ def compute_service_and_overtime(
     sched_end_dt: datetime,
     is_overnight: bool
 ) -> tuple[int, int]:
-    """
-    Calcule en secondes :
-    - service_seconds : uniquement la durée effectuée DANS la plage [sched_start_dt, sched_end_dt].
-    - overtime_seconds : la durée effectuée EN DEHORS de la plage officielle.
-    """
     check_out_dt = check_out
     if is_overnight and check_out_dt < check_in:
         check_out_dt = check_out_dt + timedelta(days=1)
@@ -1267,11 +1238,6 @@ def compute_salary_breakdown(
     hourly_rate: float,
     overtime_multiplier: float
 ) -> tuple[float, float]:
-    """
-    Calcule séparément :
-    - base_salary : rémunération stricte des heures de service
-    - overtime_salary : rémunération distincte des heures supplémentaires
-    """
     rate = max(0.0, float(hourly_rate or 0.0))
     mult = max(0.0, float(overtime_multiplier if overtime_multiplier is not None else DEFAULT_OT_MULTIPLIER))
     base_salary = round((max(0, int(service_seconds)) / 3600.0) * rate, 2)
@@ -1292,11 +1258,6 @@ def format_duration_hm(total_seconds: int) -> str:
 
 
 def extract_event_timestamp(payload_obj, raw_text: str) -> datetime:
-    """
-    Extrait l'horodatage réel de l'événement envoyé par le terminal Hikvision
-    (utile notamment lors d'un renvoi après coupure réseau).
-    Repli sur l'heure locale Africa/Kinshasa si absent ou invalide.
-    """
     candidates = []
 
     def collect_dt(obj):
@@ -1602,7 +1563,7 @@ async def dashboard(request: Request, error: str = None, success: str = None, dr
 
     conn = None
     try:
-        conn = get_db_connection()
+        conn = get_db_connection_resilient()
         with conn.cursor() as cursor:
             emp_sched_map = load_employee_schedules_map(cursor)
 
@@ -1902,7 +1863,6 @@ async def dashboard(request: Request, error: str = None, success: str = None, dr
                 </div>
             </div>
 
-            <!-- NAVIGATION PAR ONGLETS DU TABLEAU DE BORD -->
             <ul class="nav nav-pills bg-white p-2 rounded-3 shadow-sm mb-4 gap-2 flex-wrap" id="dashboardTabs" role="tablist">
                 <li class="nav-item" role="presentation">
                     <button class="nav-link active fw-semibold" id="tab-employees-btn" data-bs-toggle="pill" data-bs-target="#pane-employees" type="button" role="tab">
@@ -1927,7 +1887,6 @@ async def dashboard(request: Request, error: str = None, success: str = None, dr
             </ul>
 
             <div class="tab-content" id="dashboardTabsContent">
-                <!-- ONGLET 1 : AJOUT & GESTION DES EMPLOYÉS -->
                 <div class="tab-pane fade show active" id="pane-employees" role="tabpanel">
                     <div class="row g-4">
                         <div class="col-lg-4">
@@ -2028,7 +1987,6 @@ async def dashboard(request: Request, error: str = None, success: str = None, dr
                     </div>
                 </div>
 
-                <!-- ONGLET 2 : GESTION DES HORAIRES -->
                 <div class="tab-pane fade" id="pane-schedules" role="tabpanel">
                     <div class="row g-4">
                         <div class="col-lg-5">
@@ -2089,7 +2047,6 @@ async def dashboard(request: Request, error: str = None, success: str = None, dr
                     </div>
                 </div>
 
-                <!-- ONGLET 3 : GESTION DES TERMINAUX -->
                 <div class="tab-pane fade" id="pane-devices" role="tabpanel">
                     <div class="card shadow-sm">
                         <div class="card-header bg-secondary text-white py-3 d-flex justify-content-between align-items-center">
@@ -2128,7 +2085,6 @@ async def dashboard(request: Request, error: str = None, success: str = None, dr
                     </div>
                 </div>
 
-                <!-- ONGLET 4 : IMPORTATION MASSIVE EXCEL / CSV -->
                 <div class="tab-pane fade" id="pane-import" role="tabpanel">
                     <div class="card shadow-sm">
                         <div class="card-header bg-dark text-white py-3">
@@ -2256,7 +2212,6 @@ async def dashboard(request: Request, error: str = None, success: str = None, dr
     return HTMLResponse(content=html_content)
 
 
-# --- ROUTE IMPORTATION D'EMPLOYÉS (EXCEL / CSV) ---
 @app.post("/employees/import")
 async def import_employees(file: UploadFile = File(...), drh_session: str = Cookie(None)):
     role = get_session_role(drh_session)
@@ -2296,7 +2251,7 @@ async def import_employees(file: UploadFile = File(...), drh_session: str = Cook
             )
 
         imported_count = 0
-        conn = get_db_connection()
+        conn = get_db_connection_resilient()
         with conn.cursor() as cursor:
             for _, row in df.iterrows():
                 badge_val = str(row[col_badge]).strip() if pd.notna(row[col_badge]) else ""
@@ -2341,7 +2296,6 @@ async def import_employees(file: UploadFile = File(...), drh_session: str = Cook
         return RedirectResponse(url=f"/?error={quote('Erreur de lecture du fichier: ' + str(e))}", status_code=303)
 
 
-# --- ROUTES GESTION DES HORAIRES ---
 @app.post("/schedules/add")
 async def add_schedule(
     name: str = Form(...),
@@ -2360,7 +2314,7 @@ async def add_schedule(
 
     conn = None
     try:
-        conn = get_db_connection()
+        conn = get_db_connection_resilient()
         with conn.cursor() as cursor:
             cursor.execute("""
                 INSERT INTO work_schedules (name, start_time, end_time, late_tolerance_minutes)
@@ -2391,7 +2345,7 @@ async def delete_schedule(sched_id: int, drh_session: str = Cookie(None)):
 
     conn = None
     try:
-        conn = get_db_connection()
+        conn = get_db_connection_resilient()
         with conn.cursor() as cursor:
             cursor.execute("DELETE FROM employee_schedules WHERE schedule_id = %s", (sched_id,))
             cursor.execute("UPDATE employees SET schedule_id = NULL WHERE schedule_id = %s", (sched_id,))
@@ -2421,7 +2375,7 @@ async def add_device_manual(device_key: str = Form(...), friendly_name: str = Fo
 
     conn = None
     try:
-        conn = get_db_connection()
+        conn = get_db_connection_resilient()
         with conn.cursor() as cursor:
             cursor.execute("""
                 INSERT INTO devices_mapping (device_key, friendly_name)
@@ -2454,7 +2408,7 @@ async def rename_device(device_key: str = Form(...), friendly_name: str = Form(.
 
     conn = None
     try:
-        conn = get_db_connection()
+        conn = get_db_connection_resilient()
         with conn.cursor() as cursor:
             cursor.execute("""
                 INSERT INTO devices_mapping (device_key, friendly_name)
@@ -2486,7 +2440,7 @@ async def delete_device(device_key: str, drh_session: str = Cookie(None)):
 
     conn = None
     try:
-        conn = get_db_connection()
+        conn = get_db_connection_resilient()
         with conn.cursor() as cursor:
             cursor.execute("DELETE FROM devices_mapping WHERE device_key = %s", (device_key,))
             cursor.execute("DELETE FROM attendance_raw_logs WHERE device_id = %s", (device_key,))
@@ -2516,7 +2470,7 @@ async def delete_attendance_log(log_id: int, drh_session: str = Cookie(None)):
 
     conn = None
     try:
-        conn = get_db_connection()
+        conn = get_db_connection_resilient()
         with conn.cursor() as cursor:
             cursor.execute("DELETE FROM attendance_raw_logs WHERE id = %s", (log_id,))
             conn.commit()
@@ -2560,7 +2514,7 @@ async def attendance_reports(request: Request, start_date: str = None, end_date:
 
     conn = None
     try:
-        conn = get_db_connection()
+        conn = get_db_connection_resilient()
         with conn.cursor() as cursor:
             cursor.execute("SELECT * FROM devices_mapping")
             mappings = {row['device_key']: row['friendly_name'] for row in cursor.fetchall()}
@@ -2904,7 +2858,6 @@ async def attendance_reports(request: Request, start_date: str = None, end_date:
     return HTMLResponse(content=html_content)
 
 
-# --- ROUTE D'EXPORTATION EXCEL DU RAPPORT JOURNALIER ---
 @app.get("/reports/export/excel")
 async def export_reports_excel(request: Request, start_date: str = None, end_date: str = None, device_id: str = None, drh_session: str = Cookie(None), lang: str = Cookie(None)):
     role = get_session_role(drh_session)
@@ -2921,7 +2874,7 @@ async def export_reports_excel(request: Request, start_date: str = None, end_dat
 
     conn = None
     try:
-        conn = get_db_connection()
+        conn = get_db_connection_resilient()
         with conn.cursor() as cursor:
             cursor.execute("SELECT * FROM devices_mapping")
             mappings = {row['device_key']: row['friendly_name'] for row in cursor.fetchall()}
@@ -3068,7 +3021,7 @@ async def attendance_matrix_report(
     )
     conn = None
     try:
-        conn = get_db_connection()
+        conn = get_db_connection_resilient()
         with conn.cursor() as cursor:
             days_list, emp_matrix, s_date, e_date, departments_list, holidays_map = build_monthly_matrix_data(
                 cursor,
@@ -3262,7 +3215,6 @@ async def attendance_matrix_report(
                         </div>
                     </form>
 
-                    <!-- Légende des couleurs -->
                     <div class="d-flex flex-wrap align-items-center gap-2 mt-3 pt-2 border-top">
                         <span class="small fw-bold text-muted me-1">{tr("mat_legend", current_lang)}</span>
                         <span class="legend-item cell-ontime">
@@ -3355,7 +3307,7 @@ async def export_matrix_excel(
 
     conn = None
     try:
-        conn = get_db_connection()
+        conn = get_db_connection_resilient()
         with conn.cursor() as cursor:
             days_list, emp_matrix, s_date, e_date, _, holidays_map = build_monthly_matrix_data(
                 cursor,
@@ -3500,7 +3452,7 @@ async def attendance_summary(request: Request, start_date: str = None, end_date:
 
     conn = None
     try:
-        conn = get_db_connection()
+        conn = get_db_connection_resilient()
         with conn.cursor() as cursor:
             emp_scheds_lookup = load_employee_schedules_map(cursor)
             emp_pay_lookup = load_employee_pay_map(cursor)
@@ -3807,7 +3759,6 @@ async def attendance_summary(request: Request, start_date: str = None, end_date:
     return HTMLResponse(content=html_content)
 
 
-# --- ROUTE D'EXPORTATION EXCEL DE LA SYNTHÈSE ---
 @app.get("/summary/export/excel")
 async def export_summary_excel(request: Request, start_date: str = None, end_date: str = None, drh_session: str = Cookie(None), lang: str = Cookie(None)):
     role = get_session_role(drh_session)
@@ -3826,7 +3777,7 @@ async def export_summary_excel(request: Request, start_date: str = None, end_dat
 
     conn = None
     try:
-        conn = get_db_connection()
+        conn = get_db_connection_resilient()
         with conn.cursor() as cursor:
             emp_scheds_lookup = load_employee_schedules_map(cursor)
             emp_pay_lookup = load_employee_pay_map(cursor)
@@ -3965,7 +3916,7 @@ async def add_employee(
     clean_curr = _coerce_currency(salary_currency, SALARY_CURRENCY)
     conn = None
     try:
-        conn = get_db_connection()
+        conn = get_db_connection_resilient()
         with conn.cursor() as cursor:
             cursor.execute(
                 """
@@ -4025,7 +3976,7 @@ async def delete_employee(badge_id: str, drh_session: str = Cookie(None)):
 
     conn = None
     try:
-        conn = get_db_connection()
+        conn = get_db_connection_resilient()
         with conn.cursor() as cursor:
             cursor.execute("DELETE FROM employee_schedules WHERE badge_or_card_id = %s", (badge_id,))
             cursor.execute("DELETE FROM attendance_raw_logs WHERE badge_or_card_id = %s", (badge_id,))
@@ -4060,7 +4011,7 @@ async def edit_employee_page(request: Request, badge_id: str, drh_session: str =
     assigned_ids = set()
     conn = None
     try:
-        conn = get_db_connection()
+        conn = get_db_connection_resilient()
         with conn.cursor() as cursor:
             cursor.execute("SELECT * FROM employees WHERE badge_or_card_id = %s", (badge_id,))
             employee = cursor.fetchone()
@@ -4217,7 +4168,7 @@ async def update_employee(
     clean_curr = _coerce_currency(salary_currency, SALARY_CURRENCY)
     conn = None
     try:
-        conn = get_db_connection()
+        conn = get_db_connection_resilient()
         with conn.cursor() as cursor:
             cursor.execute("DELETE FROM employee_schedules WHERE badge_or_card_id = %s", (old_badge_id,))
             cursor.execute(
@@ -4264,10 +4215,6 @@ async def update_employee(
 
 
 def _extract_identifier_from_payload(data, raw_text: str) -> str:
-    """
-    Extrait l'identifiant employé / badge / carte depuis la charge utile Hikvision
-    (priorité à employeeNoString / employeeNo, repli sur cardNo pour carte/empreinte).
-    """
     def find_key(obj, key):
         if isinstance(obj, dict):
             if key in obj and obj[key] is not None and str(obj[key]).strip() != "":
@@ -4327,7 +4274,6 @@ async def receive_attendance(request: Request):
             device_id = f"Terminal_{query_dev.strip()}"
 
         try:
-            # Décode le premier objet JSON seulement (ignore le reste du message multipart)
             start = raw_text.index("{")
             data, _ = json.JSONDecoder().raw_decode(raw_text[start:])
 
@@ -4384,12 +4330,11 @@ async def receive_attendance(request: Request):
                 client_host = request.client.host if request.client else "UNKNOWN_IP"
             device_id = f"IP_{client_host}"
 
-        # Utilise l'horodatage réel de l'événement Hikvision (support mode hors-ligne), sinon l'heure locale
         event_punch_time = extract_event_timestamp(data, raw_text)
 
         print(f"-> Pointage validé | Matricule/Badge/Carte : {employee_no} | Appareil : {device_id} | Horodatage : {event_punch_time}")
 
-        conn = get_db_connection()
+        conn = get_db_connection_resilient()
         with conn.cursor() as cursor:
             cursor.execute(
                 """
